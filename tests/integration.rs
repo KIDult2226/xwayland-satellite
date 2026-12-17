@@ -1805,6 +1805,58 @@ fn drag_from_wayland_incr() {
     assert!(f.testwl.drag_finished());
 }
 
+fn find_xdnd_proxy(connection: &Connection) -> x::Window {
+    let xdnd_aware = connection
+        .get_reply(&x::InternAtom {
+            only_if_exists: false,
+            name: b"XdndAware",
+        })
+        .atom();
+    for _ in 0..200 {
+        let tree = connection.get_reply(&x::QueryTree {
+            window: connection.root,
+        });
+        for child in tree.children() {
+            if *child == connection.wm_window {
+                continue;
+            }
+            let attrs = connection.get_reply(&x::GetWindowAttributes { window: *child });
+            if attrs.map_state() != x::MapState::Viewable || !attrs.override_redirect() {
+                continue;
+            }
+            let prop = connection.get_reply(&x::GetProperty {
+                delete: false,
+                window: *child,
+                property: xdnd_aware,
+                r#type: x::ATOM_ANY,
+                long_offset: 0,
+                long_length: 1,
+            });
+            if prop.value::<u32>().first() == Some(&5) {
+                return *child;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("XDND proxy window not found");
+}
+
+fn send_xdnd_client_message(
+    connection: &Connection,
+    to: x::Window,
+    r#type: x::Atom,
+    data: [u32; 5],
+) {
+    connection
+        .send_and_check_request(&x::SendEvent {
+            propagate: false,
+            destination: x::SendEventDest::Window(to),
+            event_mask: x::EventMask::empty(),
+            event: &x::ClientMessageEvent::new(to, r#type, x::ClientMessageData::Data32(data)),
+        })
+        .unwrap();
+}
+
 #[test]
 fn drag_from_x11_to_wayland() {
     let mut f = Fixture::new();
@@ -1828,7 +1880,6 @@ fn drag_from_x11_to_wayland() {
             .atom()
     };
     let xdnd_selection = intern(b"XdndSelection");
-    let xdnd_aware = intern(b"XdndAware");
     let xdnd_enter = intern(b"XdndEnter");
     let xdnd_position = intern(b"XdndPosition");
     let xdnd_status = intern(b"XdndStatus");
@@ -1853,6 +1904,21 @@ fn drag_from_x11_to_wayland() {
     connection.send_selection_notify(&request);
     f.wait_and_dispatch();
 
+    // The satellite only takes the Wayland pointer grab after the X11 source
+    // announces the proxy as its XDND destination via XdndEnter.
+    let proxy = find_xdnd_proxy(&connection);
+    send_xdnd_client_message(
+        &connection,
+        proxy,
+        xdnd_enter,
+        [
+            window.resource_id(),
+            5 << 24,
+            uri_list.resource_id(),
+            image.resource_id(),
+            0,
+        ],
+    );
     // Satellite starts a Wayland drag with the stored press serial.
     for _ in 0..20 {
         f.wait_and_dispatch();
@@ -1867,64 +1933,7 @@ fn drag_from_x11_to_wayland() {
     assert!(mimes.contains(&"text/uri-list".to_string()), "{mimes:?}");
     assert!(mimes.contains(&"image/png".to_string()), "{mimes:?}");
 
-    // Find satellite's fullscreen XdndAware proxy window.
-    let mut proxy = None;
-    for _ in 0..20 {
-        let tree = connection.get_reply(&x::QueryTree {
-            window: connection.root,
-        });
-        for child in tree.children() {
-            if *child == window || *child == connection.wm_window {
-                continue;
-            }
-            let attrs = connection.get_reply(&x::GetWindowAttributes { window: *child });
-            if attrs.map_state() != x::MapState::Viewable || !attrs.override_redirect() {
-                continue;
-            }
-            let prop = connection.get_reply(&x::GetProperty {
-                delete: false,
-                window: *child,
-                property: xdnd_aware,
-                r#type: x::ATOM_ANY,
-                long_offset: 0,
-                long_length: 1,
-            });
-            if prop.value::<u32>().first() == Some(&5) {
-                proxy = Some(*child);
-                break;
-            }
-        }
-        if proxy.is_some() {
-            break;
-        }
-        f.wait_and_dispatch();
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let proxy = proxy.expect("XDND proxy window not found");
-
-    fn send_msg(connection: &Connection, to: x::Window, r#type: x::Atom, data: [u32; 5]) {
-        connection
-            .send_and_check_request(&x::SendEvent {
-                propagate: false,
-                destination: x::SendEventDest::Window(to),
-                event_mask: x::EventMask::empty(),
-                event: &x::ClientMessageEvent::new(to, r#type, x::ClientMessageData::Data32(data)),
-            })
-            .unwrap();
-    }
-    send_msg(
-        &connection,
-        proxy,
-        xdnd_enter,
-        [
-            window.resource_id(),
-            5 << 24,
-            uri_list.resource_id(),
-            image.resource_id(),
-            0,
-        ],
-    );
-    send_msg(
+    send_xdnd_client_message(
         &connection,
         proxy,
         xdnd_position,
@@ -1965,7 +1974,9 @@ fn drag_from_x11_to_wayland() {
         f.wait_and_dispatch();
         match connection.await_event() {
             xcb::Event::X(x::Event::SelectionRequest(r)) => break r,
-            xcb::Event::X(x::Event::ClientMessage(_)) => continue,
+            xcb::Event::X(x::Event::ClientMessage(_))
+            | xcb::Event::X(x::Event::MotionNotify(_))
+            | xcb::Event::X(x::Event::ButtonRelease(_)) => continue,
             other => panic!("Expected SelectionRequest, got {other:?}"),
         }
     };
@@ -2000,7 +2011,9 @@ fn drag_from_x11_to_wayland() {
         f.wait_and_dispatch();
         match connection.await_event() {
             xcb::Event::X(x::Event::SelectionRequest(r)) => break r,
-            xcb::Event::X(x::Event::ClientMessage(_)) => continue,
+            xcb::Event::X(x::Event::ClientMessage(_))
+            | xcb::Event::X(x::Event::MotionNotify(_))
+            | xcb::Event::X(x::Event::ButtonRelease(_)) => continue,
             other => panic!("Expected SelectionRequest, got {other:?}"),
         }
     };
@@ -2099,6 +2112,13 @@ fn drag_from_x11_to_x11_target() {
     );
     connection.send_selection_notify(&request);
     f.wait_and_dispatch();
+    let entry_proxy = find_xdnd_proxy(&connection);
+    send_xdnd_client_message(
+        &connection,
+        entry_proxy,
+        xdnd_enter,
+        [source.resource_id(), 5 << 24, uri_list.resource_id(), 0, 0],
+    );
     for _ in 0..20 {
         f.wait_and_dispatch();
         if f.testwl.drag_started() {
@@ -2236,6 +2256,7 @@ fn drag_from_x11_touch_serial_and_cancel() {
     };
     let xdnd_selection = intern(b"XdndSelection");
     let xdnd_finished = intern(b"XdndFinished");
+    let xdnd_enter = intern(b"XdndEnter");
     let uri_list = intern(b"text/uri-list");
 
     f.testwl.touch_down(88, surface, 0, 5.0, 5.0);
@@ -2252,6 +2273,13 @@ fn drag_from_x11_touch_serial_and_cancel() {
         &[uri_list],
     );
     connection.send_selection_notify(&request);
+    let proxy = find_xdnd_proxy(&connection);
+    send_xdnd_client_message(
+        &connection,
+        proxy,
+        xdnd_enter,
+        [window.resource_id(), 5 << 24, uri_list.resource_id(), 0, 0],
+    );
     for _ in 0..20 {
         f.wait_and_dispatch();
         if f.testwl.drag_started() {
@@ -2307,6 +2335,7 @@ fn drag_from_x11_to_wayland_incr() {
     };
     let xdnd_selection = intern(b"XdndSelection");
     let xdnd_finished = intern(b"XdndFinished");
+    let xdnd_enter = intern(b"XdndEnter");
     let image = intern(b"image/png");
     let incr = intern(b"INCR");
 
@@ -2326,6 +2355,13 @@ fn drag_from_x11_to_wayland_incr() {
         &[image],
     );
     connection.send_selection_notify(&request);
+    let proxy = find_xdnd_proxy(&connection);
+    send_xdnd_client_message(
+        &connection,
+        proxy,
+        xdnd_enter,
+        [window.resource_id(), 5 << 24, image.resource_id(), 0, 0],
+    );
     for _ in 0..20 {
         f.wait_and_dispatch();
         if f.testwl.drag_started() {
@@ -2344,7 +2380,9 @@ fn drag_from_x11_to_wayland_incr() {
         f.wait_and_dispatch();
         match connection.await_event() {
             xcb::Event::X(x::Event::SelectionRequest(r)) => break r,
-            xcb::Event::X(x::Event::ClientMessage(_)) => continue,
+            xcb::Event::X(x::Event::ClientMessage(_))
+            | xcb::Event::X(x::Event::MotionNotify(_))
+            | xcb::Event::X(x::Event::ButtonRelease(_)) => continue,
             other => panic!("Expected SelectionRequest, got {other:?}"),
         }
     };

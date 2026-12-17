@@ -823,6 +823,9 @@ impl Event for client::wl_pointer::Event {
                     }
                 }
 
+                if button == LEFT {
+                    log::debug!("Wayland pointer left button pressed={pressed} serial={serial}");
+                }
                 server.button(serial, time, button, convert_wenum(button_state));
                 drop(query);
                 cmd.run_on(&mut state.world);

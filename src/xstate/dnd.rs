@@ -9,7 +9,7 @@ use smithay_client_toolkit::data_device_manager::data_offer::DragOffer;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use wayland_client::protocol::wl_data_device_manager::DndAction;
-use xcb::{Xid, XidNew, x};
+use xcb::{Raw, Xid, XidNew, x};
 
 const XDND_VERSION: u32 = 5;
 
@@ -37,7 +37,18 @@ struct WlDrag {
 
 /// An active X11 drag source (X11 -> Wayland), seen through our XDND proxy window.
 struct X11Source {
+    /// XdndSelection owner from XFixes (GTK3 uses a private IPC window here).
     owner: x::Window,
+    /// Source window announced in XdndEnter/Position (receives XdndStatus/Finished).
+    source_window: Option<x::Window>,
+    /// Whether the Wayland drag was started from a touch press.
+    touch: bool,
+    /// Serial of the Wayland press that started this drag (for same-gesture checks).
+    press_serial: Option<u32>,
+    /// Synthetic release was already sent to the X11 source for this drag.
+    synthetic_release_sent: bool,
+    /// TARGETS list returned by the X11 selection owner, used if XdndEnter omits types.
+    targets_atoms: Option<Vec<x::Atom>>,
     version: u32,
     /// (Wayland MIME, source X11 target atom)
     mimes: Vec<(String, x::Atom)>,
@@ -52,6 +63,16 @@ struct X11Source {
     wayland_dropped: bool,
     wayland_finished: bool,
     deadline: Option<Instant>,
+}
+
+impl X11Source {
+    fn target_window(&self) -> x::Window {
+        self.source_window.unwrap_or(self.owner)
+    }
+
+    fn matches_sender(&self, window: x::Window) -> bool {
+        window == self.owner || self.source_window == Some(window) || self.source_window.is_none()
+    }
 }
 
 /// An X11 target we are forwarding an X11-originated drag to (drag over an X11 window).
@@ -607,14 +628,126 @@ impl XState {
         } else {
             source.wayland_accepted || (source.wayland_started && !source.wayland_dropped)
         };
-        let owner = source.owner;
+        let destination = source.target_window();
         let flags = 2 | u32::from(accepted);
         let action = self.atoms.xdnd_action_copy.resource_id();
+        debug!(
+            "sending XdndStatus to {destination:?} accepted={accepted} proxy={:?}",
+            proxy
+        );
         self.send_xdnd_message(
-            owner,
+            destination,
             self.atoms.xdnd_status,
             [proxy.resource_id(), flags, 0, 0, action],
         );
+    }
+
+    fn x11_pointer_state(&self) -> Option<(x::KeyButMask, x::Window, i16, i16)> {
+        let window = self.dnd.proxy.unwrap_or(self.dnd.window);
+        let reply = self
+            .connection
+            .wait_for_reply(self.connection.send_request(&x::QueryPointer { window }))
+            .ok()?;
+        Some((reply.mask(), reply.root(), reply.root_x(), reply.root_y()))
+    }
+
+    /// Send one synthetic motion directly to the X11 drag source. This lets a
+    /// source that already consumed its motion events before the proxy mapped
+    /// discover the proxy as its XDND destination and establish an action.
+    fn send_synthetic_motion(&mut self) {
+        let Some((_, root, root_x, root_y)) = self.x11_pointer_state() else {
+            return;
+        };
+        let Some(source) = self.dnd.x11_source.as_ref() else {
+            return;
+        };
+        let window = source.target_window();
+        let event = x::MotionNotifyEvent::new(
+            x::Motion::Normal,
+            x::CURRENT_TIME,
+            root,
+            window,
+            x::WINDOW_NONE,
+            root_x,
+            root_y,
+            0,
+            0,
+            x::KeyButMask::BUTTON1,
+            true,
+        );
+        if let Err(e) = self.connection.send_and_check_request(&x::SendEvent {
+            propagate: false,
+            destination: x::SendEventDest::Window(window),
+            event_mask: x::EventMask::empty(),
+            event: &event,
+        }) {
+            debug!("failed to send synthetic X11 motion to {window:?}: {e:?}");
+        } else {
+            debug!("sent synthetic X11 motion to {window:?} at {root_x},{root_y}");
+        }
+    }
+
+    /// Deliver the physical release swallowed by the Wayland DnD grab to the
+    /// X11 source that still owns the button grab. Only sent for the same
+    /// still-active press and only while Xwayland still reports button 1 down.
+    fn send_synthetic_button_release(&mut self, server_state: &RealServerState) -> bool {
+        let Some(source) = self.dnd.x11_source.as_mut() else {
+            return false;
+        };
+        if source.synthetic_release_sent || !source.wayland_started || source.touch {
+            return false;
+        }
+        let Some(press_serial) = source.press_serial else {
+            return false;
+        };
+        let same_press = server_state
+            .last_press
+            .as_ref()
+            .is_some_and(|p| !p.touch && p.serial == press_serial);
+        if !same_press {
+            return false;
+        }
+        let Some((mask, root, root_x, root_y)) = self.x11_pointer_state() else {
+            return false;
+        };
+        if !mask.contains(x::KeyButMask::BUTTON1) {
+            return false;
+        }
+        let window = match self.dnd.x11_source.as_ref() {
+            Some(s) => s.target_window(),
+            None => return false,
+        };
+        let event = x::ButtonPressEvent::new(
+            1,
+            x::CURRENT_TIME,
+            root,
+            window,
+            x::WINDOW_NONE,
+            root_x,
+            root_y,
+            0,
+            0,
+            x::KeyButMask::BUTTON1,
+            true,
+        );
+        // ButtonRelease uses the ButtonPress wire layout with event opcode 5.
+        unsafe {
+            *(event.as_raw() as *mut u8) = 5;
+        }
+        if let Err(e) = self.connection.send_and_check_request(&x::SendEvent {
+            propagate: false,
+            destination: x::SendEventDest::Window(window),
+            event_mask: x::EventMask::empty(),
+            event: &event,
+        }) {
+            debug!("failed to send synthetic X11 release to {window:?}: {e:?}");
+            return false;
+        }
+        if let Some(source) = self.dnd.x11_source.as_mut() {
+            source.synthetic_release_sent = true;
+        }
+        debug!("sent synthetic X11 button release to {window:?}");
+        true
     }
 
     fn finish_x11_source(&mut self, server_state: &mut RealServerState, success: bool) {
@@ -622,14 +755,40 @@ impl XState {
             "finish_x11_source success={success} target={}",
             self.dnd.x11_target.is_some()
         );
-        if let (Some(source), Some(proxy)) = (self.dnd.x11_source.as_ref(), self.dnd.proxy) {
+        let source_state = self
+            .dnd
+            .x11_source
+            .as_ref()
+            .map(|s| (s.entered, s.target_window()));
+        if let (Some((entered, destination)), Some(proxy)) = (source_state, self.dnd.proxy)
+            && !success
+        {
+            // Clear any previous copy action before synthesising the release;
+            // GTK then cancels the drag instead of treating it as a drop.
+            let target_id = if entered {
+                proxy.resource_id()
+            } else {
+                x::WINDOW_NONE.resource_id()
+            };
+            self.send_xdnd_message(destination, self.atoms.xdnd_status, [target_id, 0, 0, 0, 0]);
+        }
+        let release_sent = self.send_synthetic_button_release(server_state);
+        if let (Some((entered, destination)), Some(proxy)) = (source_state, self.dnd.proxy) {
             let flags = u32::from(success);
             let action = self.atoms.xdnd_action_copy.resource_id();
-            let owner = source.owner;
+            let target_id = if entered {
+                proxy.resource_id()
+            } else {
+                x::WINDOW_NONE.resource_id()
+            };
+            debug!(
+                "sending XdndFinished to {destination:?} success={success} proxy={:?} entered={entered} release_sent={release_sent}",
+                proxy
+            );
             self.send_xdnd_message(
-                owner,
+                destination,
                 self.atoms.xdnd_finished,
-                [proxy.resource_id(), flags, action, 0, 0],
+                [target_id, flags, action, 0, 0],
             );
         }
         self.end_x11_drag(server_state);
@@ -668,6 +827,11 @@ impl XState {
         let action = self.atoms.xdnd_action_copy;
         self.dnd.x11_source = Some(X11Source {
             owner,
+            source_window: None,
+            touch: false,
+            press_serial: None,
+            synthetic_release_sent: false,
+            targets_atoms: None,
             version: 0,
             mimes: Vec::new(),
             selection: None,
@@ -756,37 +920,60 @@ impl XState {
             targets,
         ));
         let started = server_state.start_x11_dnd(names, Rc::downgrade(&selection));
+        let wayland_started = started.is_some();
         if let Some(source) = self.dnd.x11_source.as_mut() {
             source.mimes = mimes;
             source.selection = Some(selection);
-            source.wayland_started = started;
-            source.deadline = if started {
+            source.wayland_started = wayland_started;
+            if let Some((touch, serial)) = started {
+                source.touch = touch;
+                source.press_serial = Some(serial);
+            }
+            source.deadline = if wayland_started {
                 None
             } else {
                 Some(Instant::now() + Duration::from_secs(2))
             };
         }
-        if !started {
+        if !wayland_started {
             debug!("Wayland drag source unavailable; keeping X11 drag for fallback/timeout");
+        }
+        // Some sources have already moved before the proxy window was mapped
+        // and will not send XdndEnter/Position on their own. Drive one motion
+        // over the proxy so GTK establishes this proxy as its XDND destination.
+        let needs_motion = self
+            .dnd
+            .x11_source
+            .as_ref()
+            .is_some_and(|s| s.wayland_started && !s.touch);
+        if needs_motion {
+            self.send_synthetic_motion();
         }
         self.send_source_status();
     }
 
     fn handle_source_enter(&mut self, data: [u32; 5], server_state: &mut RealServerState) {
-        let owner = x::Window::new(data[0]);
-        if self.dnd.x11_source.as_ref().map(|s| s.owner) != Some(owner) {
-            debug!("ignoring XdndEnter from unknown source {owner:?}");
+        let source_window = x::Window::new(data[0]);
+        let Some(source) = self.dnd.x11_source.as_mut() else {
+            debug!("ignoring XdndEnter without active X11 source {source_window:?}");
+            return;
+        };
+        if !source.matches_sender(source_window) {
+            debug!("ignoring XdndEnter from unknown source {source_window:?}");
             return;
         }
+        source.source_window = Some(source_window);
+        debug!(
+            "XdndEnter from source_window {source_window:?} (selection owner {:?})",
+            source.owner
+        );
         let version = data[1] >> 24;
         if version < 2 {
             warn!("ignoring XDND source with unsupported version {version}");
             return;
         }
-        if let Some(source) = self.dnd.x11_source.as_mut() {
-            source.version = version.min(XDND_VERSION);
-            source.entered = true;
-        }
+        source.version = version.min(XDND_VERSION);
+        source.entered = true;
         let atoms: Vec<x::Atom> = if data[1] & 1 == 0 {
             [data[2], data[3], data[4]]
                 .into_iter()
@@ -798,7 +985,7 @@ impl XState {
                 .connection
                 .wait_for_reply(self.connection.send_request(&x::GetProperty {
                     delete: false,
-                    window: owner,
+                    window: source_window,
                     property: self.atoms.xdnd_type_list,
                     r#type: x::ATOM_ANY,
                     long_offset: 0,
@@ -810,11 +997,21 @@ impl XState {
                     .map(|a| x::Atom::new(*a))
                     .collect(),
                 Err(e) => {
-                    warn!("Failed to read XdndTypeList from {owner:?}: {e:?}");
+                    warn!("Failed to read XdndTypeList from {source_window:?}: {e:?}");
                     Vec::new()
                 }
             }
         };
+        let mut atoms = atoms;
+        if atoms.is_empty()
+            && let Some(stored) = self
+                .dnd
+                .x11_source
+                .as_ref()
+                .and_then(|s| s.targets_atoms.clone())
+        {
+            atoms = stored;
+        }
         let already = self
             .dnd
             .x11_source
@@ -828,12 +1025,15 @@ impl XState {
     }
 
     fn handle_source_position(&mut self, data: [u32; 5]) {
-        let owner = x::Window::new(data[0]);
+        let sender = x::Window::new(data[0]);
         let Some(source) = self.dnd.x11_source.as_mut() else {
             return;
         };
-        if source.owner != owner {
+        if !source.matches_sender(sender) {
             return;
+        }
+        if source.source_window.is_none() {
+            source.source_window = Some(sender);
         }
         let pos = (
             (data[2] >> 16) as u16 as i16,
@@ -846,11 +1046,11 @@ impl XState {
     }
 
     fn handle_source_leave(&mut self, data: [u32; 5], server_state: &mut RealServerState) {
-        let owner = x::Window::new(data[0]);
+        let sender = x::Window::new(data[0]);
         let Some(source) = self.dnd.x11_source.as_ref() else {
             return;
         };
-        if source.owner != owner {
+        if !source.matches_sender(sender) {
             return;
         }
         debug!("X11 XDND source sent XdndLeave");
@@ -860,15 +1060,18 @@ impl XState {
     }
 
     fn handle_source_drop(&mut self, data: [u32; 5], server_state: &mut RealServerState) {
-        let owner = x::Window::new(data[0]);
+        let sender = x::Window::new(data[0]);
         let Some(source) = self.dnd.x11_source.as_mut() else {
             return;
         };
-        if source.owner != owner {
+        if !source.matches_sender(sender) {
             return;
         }
+        if source.source_window.is_none() {
+            source.source_window = Some(sender);
+        }
         source.dropped = true;
-        source.timestamp = data[2];
+        source.timestamp = data[1];
         source.deadline = Some(Instant::now() + Duration::from_secs(5));
         let Some(target) = self.dnd.x11_target.as_mut() else {
             if source.wayland_finished {
@@ -982,12 +1185,19 @@ impl XState {
     }
 
     fn handle_local_position(&mut self, window: x::Window, pos: (i16, i16)) {
-        let Some(source_owner) = self.dnd.x11_source.as_ref().map(|s| s.owner) else {
+        let Some((source_owner, source_window)) = self
+            .dnd
+            .x11_source
+            .as_ref()
+            .map(|s| (s.owner, s.source_window))
+        else {
             return;
         };
-        let new_target = self
-            .find_xdnd_target(window, pos)
-            .filter(|t| t.window != source_owner && Some(t.window) != self.dnd.proxy);
+        let new_target = self.find_xdnd_target(window, pos).filter(|t| {
+            t.window != source_owner
+                && Some(t.window) != source_window
+                && Some(t.window) != self.dnd.proxy
+        });
         let Some(new_target) = new_target else {
             self.handle_local_leave();
             return;
@@ -1209,7 +1419,18 @@ impl XState {
                         .iter()
                         .map(|a| x::Atom::new(*a))
                         .collect();
-                    self.start_wayland_source_from_atoms(atoms, server_state);
+                    debug!("XdndSelection TARGETS atoms {atoms:?}");
+                    if let Some(source) = self.dnd.x11_source.as_mut() {
+                        source.targets_atoms = Some(atoms.clone());
+                    }
+                    let already = self
+                        .dnd
+                        .x11_source
+                        .as_ref()
+                        .is_some_and(|s| s.wayland_started);
+                    if !already && !atoms.is_empty() {
+                        self.start_wayland_source_from_atoms(atoms, server_state);
+                    }
                 }
                 Err(e) => warn!("Failed to read XdndSelection targets: {e:?}"),
             }

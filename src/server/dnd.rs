@@ -206,10 +206,10 @@ impl<S: X11Selection> InnerServerState<S> {
         &mut self,
         mimes: Vec<String>,
         selection: std::rc::Weak<S>,
-    ) -> bool {
+    ) -> Option<(bool, u32)> {
         let Some(press) = self.last_press.clone() else {
             warn!("Cannot start Wayland drag for X11 source: no recent pointer/touch press");
-            return false;
+            return None;
         };
         if let Some(seat) = &press.seat {
             debug!(
@@ -226,7 +226,7 @@ impl<S: X11Selection> InnerServerState<S> {
             selection,
         ) else {
             warn!("Could not start Wayland drag: data device unavailable");
-            return false;
+            return None;
         };
         self.world.x11_dnd_source = Some(source);
         self.world.x11_dnd = Default::default();
@@ -236,7 +236,7 @@ impl<S: X11Selection> InnerServerState<S> {
             "started Wayland drag source (serial {}, touch {})",
             press.serial, press.touch
         );
-        true
+        Some((press.touch, press.serial))
     }
 
     pub(crate) fn end_x11_dnd(&mut self) {
