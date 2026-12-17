@@ -204,6 +204,15 @@ impl XState {
                     | SelectionEventMask::SELECTION_CLIENT_CLOSE,
             })
             .unwrap();
+        connection
+            .send_and_check_request(&xcb::xfixes::SelectSelectionInput {
+                window: root,
+                selection: atoms.xdnd_selection,
+                event_mask: SelectionEventMask::SET_SELECTION_OWNER
+                    | SelectionEventMask::SELECTION_WINDOW_DESTROY
+                    | SelectionEventMask::SELECTION_CLIENT_CLOSE,
+            })
+            .unwrap();
         {
             // Setup default cursor theme
             let ctx = CursorContext::new(&connection, screen).unwrap();
@@ -339,7 +348,7 @@ impl XState {
     }
 
     pub fn handle_events(&mut self, server_state: &mut super::RealServerState) -> bool {
-        self.handle_dnd_timeouts();
+        self.handle_dnd_timeouts(server_state);
         self.handle_dnd_incr_timeout();
         macro_rules! unwrap_or_skip_bad_window_cont {
             ($err:expr) => {
@@ -361,6 +370,9 @@ impl XState {
 
             match event {
                 xcb::Event::X(x::Event::CreateNotify(e)) => {
+                    if self.dnd.is_internal_window(e.window()) {
+                        continue;
+                    }
                     debug!("new window: {e:?}");
                     server_state.new_window(
                         e.window(),
@@ -370,6 +382,9 @@ impl XState {
                     );
                 }
                 xcb::Event::X(x::Event::ReparentNotify(e)) => {
+                    if self.dnd.is_internal_window(e.window()) {
+                        continue;
+                    }
                     debug!("reparent event: {e:?}");
                     if e.parent() == self.root {
                         let geometry = self.connection.send_request(&x::GetGeometry {
@@ -402,6 +417,9 @@ impl XState {
                     }
                 }
                 xcb::Event::X(x::Event::MapRequest(e)) => {
+                    if self.dnd.is_internal_window(e.window()) {
+                        continue;
+                    }
                     debug!("requested to map {:?}", e.window());
                     unwrap_or_skip_bad_window_cont!(self.connection.send_and_check_request(
                         &x::ConfigureWindow {
@@ -415,6 +433,9 @@ impl XState {
                     );
                 }
                 xcb::Event::X(x::Event::MapNotify(e)) => {
+                    if self.dnd.is_internal_window(e.window()) {
+                        continue;
+                    }
                     unwrap_or_skip_bad_window_cont!(self.connection.send_and_check_request(
                         &x::ChangeWindowAttributes {
                             window: e.window(),
@@ -436,9 +457,15 @@ impl XState {
                     ));
                 }
                 xcb::Event::X(x::Event::ConfigureNotify(e)) => {
+                    if self.dnd.is_internal_window(e.window()) {
+                        continue;
+                    }
                     server_state.reconfigure_window(e);
                 }
                 xcb::Event::X(x::Event::UnmapNotify(e)) => {
+                    if self.dnd.is_internal_window(e.window()) {
+                        continue;
+                    }
                     if e.window() == self.root {
                         warn!("ignoring UnmapNotify for the root window");
                         continue;
@@ -480,6 +507,9 @@ impl XState {
                     ));
                 }
                 xcb::Event::X(x::Event::DestroyNotify(e)) => {
+                    if self.dnd.is_internal_window(e.window()) {
+                        continue;
+                    }
                     debug!("destroying window {:?}", e.window());
                     server_state.destroy_window(e.window());
                 }
@@ -949,6 +979,7 @@ xcb::atoms_struct! {
         xdnd_proxy => b"XdndProxy" only_if_exists = false,
         xdnd_selection => b"XdndSelection" only_if_exists = false,
         xdnd_type_list => b"XdndTypeList" only_if_exists = false,
+        xdnd_targets => b"_xdnd_targets" only_if_exists = false,
         xdnd_enter => b"XdndEnter" only_if_exists = false,
         xdnd_position => b"XdndPosition" only_if_exists = false,
         xdnd_status => b"XdndStatus" only_if_exists = false,

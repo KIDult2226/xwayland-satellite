@@ -1,14 +1,15 @@
 //! Wayland -> X11 drag and drop: satellite plays the XDND source for a Wayland drag that hovers
 //! one of our X windows, and feeds the drop from the Wayland data offer.
-use super::selection::WaylandIncrInfo;
+use super::selection::{Selection, WaylandIncrInfo};
 use super::{XState, get_atom_name};
 use crate::RealServerState;
 use crate::server::dnd::DndEvent;
 use log::{debug, warn};
 use smithay_client_toolkit::data_device_manager::data_offer::DragOffer;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 use wayland_client::protocol::wl_data_device_manager::DndAction;
-use xcb::{Xid, x};
+use xcb::{Xid, XidNew, x};
 
 const XDND_VERSION: u32 = 5;
 
@@ -34,11 +35,48 @@ struct WlDrag {
     drop_deadline: Option<Instant>,
 }
 
+/// An active X11 drag source (X11 -> Wayland), seen through our XDND proxy window.
+struct X11Source {
+    owner: x::Window,
+    version: u32,
+    /// (Wayland MIME, source X11 target atom)
+    mimes: Vec<(String, x::Atom)>,
+    selection: Option<Rc<Selection>>,
+    timestamp: u32,
+    last_pos: (i16, i16),
+    last_action: x::Atom,
+    entered: bool,
+    dropped: bool,
+    wayland_started: bool,
+    wayland_accepted: bool,
+    wayland_dropped: bool,
+    wayland_finished: bool,
+    deadline: Option<Instant>,
+}
+
+/// An X11 target we are forwarding an X11-originated drag to (drag over an X11 window).
+struct ForwardedTarget {
+    window: x::Window,
+    dest: x::Window,
+    version: u32,
+    awaiting_status: bool,
+    moved_while_waiting: bool,
+    accepted: bool,
+    dropped: bool,
+    pos: (i16, i16),
+}
+
 pub(super) struct Dnd {
     window: x::Window,
     drag: Option<WlDrag>,
-    /// Outgoing X11 INCR transfer for the current drop, if any.
+    /// Outgoing X11 INCR transfer for the current W->X drop, if any.
     incr: Option<WaylandIncrInfo>,
+    /// Fullscreen XdndAware proxy used to intercept X11-originated drags.
+    proxy: Option<x::Window>,
+    /// Requestor window for XdndSelection conversions when serving X11 data to Wayland.
+    x11_window: x::Window,
+    x11_source: Option<X11Source>,
+    x11_target: Option<ForwardedTarget>,
 }
 
 impl Dnd {
@@ -59,11 +97,35 @@ impl Dnd {
                 value_list: &[],
             })
             .expect("Couldn't create window for drag and drop");
+        let x11_window = connection.generate_id();
+        connection
+            .send_and_check_request(&x::CreateWindow {
+                wid: x11_window,
+                width: 1,
+                height: 1,
+                depth: 0,
+                parent: root,
+                x: 0,
+                y: 0,
+                border_width: 0,
+                class: x::WindowClass::InputOnly,
+                visual: x::COPY_FROM_PARENT,
+                value_list: &[x::Cw::EventMask(x::EventMask::PROPERTY_CHANGE)],
+            })
+            .expect("Couldn't create XDND selection window");
         Self {
             window,
             drag: None,
             incr: None,
+            proxy: None,
+            x11_window,
+            x11_source: None,
+            x11_target: None,
         }
+    }
+
+    pub(super) fn is_internal_window(&self, window: x::Window) -> bool {
+        window == self.window || window == self.x11_window || self.proxy == Some(window)
     }
 }
 
@@ -299,6 +361,13 @@ impl XState {
         self.dnd.incr = None;
         if let Some(drag) = self.dnd.drag.take() {
             drag.offer.destroy();
+            let _ = self
+                .connection
+                .send_and_check_request(&x::SetSelectionOwner {
+                    owner: x::WINDOW_NONE,
+                    selection: self.atoms.xdnd_selection,
+                    time: x::CURRENT_TIME,
+                });
         }
     }
 
@@ -422,9 +491,726 @@ impl XState {
                         }
                     }
                 }
+                DndEvent::SourceTarget(target) => self.handle_source_target(target),
+                DndEvent::SourceCancelled => self.handle_source_cancelled(server_state),
+                DndEvent::SourceDropped => self.handle_source_dropped(),
+                DndEvent::SourceFinished => self.handle_source_finished(server_state),
+                DndEvent::SourceAction(action) => {
+                    debug!("Wayland target action: {action:?}");
+                }
+                DndEvent::LocalEnter { window, x, y } => self.handle_local_position(window, (x, y)),
+                DndEvent::LocalMotion { window, x, y } => {
+                    self.handle_local_position(window, (x, y));
+                }
+                DndEvent::LocalLeave => self.handle_local_leave(),
+                DndEvent::LocalDrop => self.handle_local_drop(server_state),
             }
         }
         server_state.flush_wayland();
+    }
+
+    fn ensure_xdnd_proxy(&mut self) -> Option<x::Window> {
+        if let Some(proxy) = self.dnd.proxy {
+            let _ = self
+                .connection
+                .send_and_check_request(&x::MapWindow { window: proxy });
+            let _ = self.connection.send_and_check_request(&x::ConfigureWindow {
+                window: proxy,
+                value_list: &[x::ConfigWindow::StackMode(x::StackMode::Above)],
+            });
+            return Some(proxy);
+        }
+        let (width, height) = {
+            let screen = self.connection.get_setup().roots().next()?;
+            let w = screen.width_in_pixels();
+            let h = screen.height_in_pixels();
+            // Xwayland may report a 0x0 screen when no output is connected yet.
+            if w == 0 || h == 0 {
+                (32767, 32767)
+            } else {
+                (w, h)
+            }
+        };
+        let proxy = self.connection.generate_id();
+        if let Err(e) = self.connection.send_and_check_request(&x::CreateWindow {
+            wid: proxy,
+            width,
+            height,
+            depth: 0,
+            parent: self.root,
+            x: 0,
+            y: 0,
+            border_width: 0,
+            class: x::WindowClass::InputOutput,
+            visual: x::COPY_FROM_PARENT,
+            value_list: &[x::Cw::OverrideRedirect(true)],
+        }) {
+            warn!("Failed to create XDND proxy window: {e:?}");
+            return None;
+        }
+        if let Err(e) = self.connection.send_and_check_request(&x::ChangeProperty {
+            mode: x::PropMode::Replace,
+            window: proxy,
+            property: self.atoms.xdnd_aware,
+            r#type: x::ATOM_ATOM,
+            data: &[XDND_VERSION],
+        }) {
+            warn!("Failed to set XdndAware on proxy: {e:?}");
+            return None;
+        }
+        self.dnd.proxy = Some(proxy);
+        if let Err(e) = self
+            .connection
+            .send_and_check_request(&x::MapWindow { window: proxy })
+        {
+            warn!("Failed to map XDND proxy: {e:?}");
+            return None;
+        }
+        let _ = self.connection.send_and_check_request(&x::ConfigureWindow {
+            window: proxy,
+            value_list: &[x::ConfigWindow::StackMode(x::StackMode::Above)],
+        });
+        debug!("mapped XDND proxy window {proxy:?}");
+        Some(proxy)
+    }
+
+    fn unmap_xdnd_proxy(&mut self) {
+        if let Some(proxy) = self.dnd.proxy {
+            let _ = self
+                .connection
+                .send_and_check_request(&x::UnmapWindow { window: proxy });
+        }
+    }
+
+    fn send_xdnd_message(&self, destination: x::Window, r#type: x::Atom, data: [u32; 5]) {
+        let event =
+            x::ClientMessageEvent::new(destination, r#type, x::ClientMessageData::Data32(data));
+        if let Err(e) = self.connection.send_and_check_request(&x::SendEvent {
+            propagate: false,
+            destination: x::SendEventDest::Window(destination),
+            event_mask: x::EventMask::empty(),
+            event: &event,
+        }) {
+            warn!("Failed to send XDND message: {e:?}");
+        }
+    }
+
+    fn send_source_status(&mut self) {
+        let (Some(source), Some(proxy)) = (self.dnd.x11_source.as_ref(), self.dnd.proxy) else {
+            return;
+        };
+        if !source.entered && source.last_pos == (0, 0) {
+            return;
+        }
+        let accepted = if let Some(target) = &self.dnd.x11_target {
+            target.accepted
+        } else {
+            source.wayland_accepted || (source.wayland_started && !source.wayland_dropped)
+        };
+        let owner = source.owner;
+        let flags = 2 | u32::from(accepted);
+        let action = self.atoms.xdnd_action_copy.resource_id();
+        self.send_xdnd_message(
+            owner,
+            self.atoms.xdnd_status,
+            [proxy.resource_id(), flags, 0, 0, action],
+        );
+    }
+
+    fn finish_x11_source(&mut self, server_state: &mut RealServerState, success: bool) {
+        if let (Some(source), Some(proxy)) = (self.dnd.x11_source.as_ref(), self.dnd.proxy) {
+            let flags = u32::from(success);
+            let action = self.atoms.xdnd_action_copy.resource_id();
+            let owner = source.owner;
+            self.send_xdnd_message(
+                owner,
+                self.atoms.xdnd_finished,
+                [proxy.resource_id(), flags, action, 0, 0],
+            );
+        }
+        self.end_x11_drag(server_state);
+    }
+
+    fn end_x11_drag(&mut self, server_state: &mut RealServerState) {
+        if let (Some(target), Some(proxy)) = (self.dnd.x11_target.as_ref(), self.dnd.proxy) {
+            let t = Target {
+                window: target.window,
+                dest: target.dest,
+                version: target.version,
+            };
+            send_xdnd(&self.connection, proxy, &t, self.atoms.xdnd_leave, [0; 4]);
+        }
+        self.dnd.x11_source = None;
+        self.dnd.x11_target = None;
+        self.unmap_xdnd_proxy();
+        server_state.end_x11_dnd();
+    }
+
+    fn start_x11_source(
+        &mut self,
+        owner: x::Window,
+        timestamp: u32,
+        server_state: &mut RealServerState,
+    ) {
+        self.end_x11_drag(server_state);
+        if self.ensure_xdnd_proxy().is_none() {
+            return;
+        }
+        let timestamp = if timestamp == 0 {
+            x::CURRENT_TIME
+        } else {
+            timestamp
+        };
+        let action = self.atoms.xdnd_action_copy;
+        self.dnd.x11_source = Some(X11Source {
+            owner,
+            version: 0,
+            mimes: Vec::new(),
+            selection: None,
+            timestamp,
+            last_pos: (0, 0),
+            last_action: action,
+            entered: false,
+            dropped: false,
+            wayland_started: false,
+            wayland_accepted: false,
+            wayland_dropped: false,
+            wayland_finished: false,
+            deadline: Some(Instant::now() + Duration::from_secs(5)),
+        });
+        if let Err(e) = self
+            .connection
+            .send_and_check_request(&x::ConvertSelection {
+                requestor: self.dnd.x11_window,
+                selection: self.atoms.xdnd_selection,
+                target: self.atoms.targets,
+                property: self.atoms.xdnd_targets,
+                time: timestamp,
+            })
+        {
+            warn!("Failed to query XdndSelection TARGETS: {e:?}");
+            self.end_x11_drag(server_state);
+        } else {
+            debug!("new X11 XDND source {owner:?}");
+        }
+    }
+
+    fn start_wayland_source_from_atoms(
+        &mut self,
+        atoms: Vec<x::Atom>,
+        server_state: &mut RealServerState,
+    ) {
+        let Some((timestamp, already_started)) = self
+            .dnd
+            .x11_source
+            .as_ref()
+            .map(|s| (s.timestamp, s.wayland_started))
+        else {
+            return;
+        };
+        if already_started {
+            return;
+        }
+        let mut targets = Vec::new();
+        let mut mimes = Vec::new();
+        let mut seen: Vec<String> = Vec::new();
+        for atom in atoms {
+            if atom == x::ATOM_NONE
+                || [
+                    self.atoms.targets,
+                    self.atoms.timestamp,
+                    self.atoms.multiple,
+                    self.atoms.save_targets,
+                ]
+                .contains(&atom)
+            {
+                continue;
+            }
+            let Some(mime) = self.mime_from_atom(atom) else {
+                continue;
+            };
+            if seen.contains(&mime) {
+                continue;
+            }
+            seen.push(mime.clone());
+            let property = self.intern(&format!("{mime}_XdndSelection"));
+            targets.push((mime.clone(), atom, property));
+            mimes.push((mime, atom));
+        }
+        if targets.is_empty() {
+            warn!("X11 XDND source offered no usable targets");
+            return;
+        }
+        let names: Vec<String> = targets.iter().map(|(name, _, _)| name.clone()).collect();
+        let selection = Rc::new(Selection::new_xdnd(
+            self.connection.clone(),
+            self.dnd.x11_window,
+            self.atoms.xdnd_selection,
+            timestamp,
+            self.atoms.incr,
+            targets,
+        ));
+        let started = server_state.start_x11_dnd(names, Rc::downgrade(&selection));
+        if let Some(source) = self.dnd.x11_source.as_mut() {
+            source.mimes = mimes;
+            source.selection = Some(selection);
+            source.wayland_started = started;
+            source.deadline = if started {
+                None
+            } else {
+                Some(Instant::now() + Duration::from_secs(2))
+            };
+        }
+        if !started {
+            debug!("Wayland drag source unavailable; keeping X11 drag for fallback/timeout");
+        }
+        self.send_source_status();
+    }
+
+    fn handle_source_enter(&mut self, data: [u32; 5], server_state: &mut RealServerState) {
+        let owner = x::Window::new(data[0]);
+        if self.dnd.x11_source.as_ref().map(|s| s.owner) != Some(owner) {
+            debug!("ignoring XdndEnter from unknown source {owner:?}");
+            return;
+        }
+        let version = data[1] >> 24;
+        if version < 2 {
+            warn!("ignoring XDND source with unsupported version {version}");
+            return;
+        }
+        if let Some(source) = self.dnd.x11_source.as_mut() {
+            source.version = version.min(XDND_VERSION);
+            source.entered = true;
+        }
+        let atoms: Vec<x::Atom> = if data[1] & 1 == 0 {
+            [data[2], data[3], data[4]]
+                .into_iter()
+                .filter(|v| *v != 0)
+                .map(x::Atom::new)
+                .collect()
+        } else {
+            match self
+                .connection
+                .wait_for_reply(self.connection.send_request(&x::GetProperty {
+                    delete: false,
+                    window: owner,
+                    property: self.atoms.xdnd_type_list,
+                    r#type: x::ATOM_ANY,
+                    long_offset: 0,
+                    long_length: 4096,
+                })) {
+                Ok(reply) => reply
+                    .value::<u32>()
+                    .iter()
+                    .map(|a| x::Atom::new(*a))
+                    .collect(),
+                Err(e) => {
+                    warn!("Failed to read XdndTypeList from {owner:?}: {e:?}");
+                    Vec::new()
+                }
+            }
+        };
+        let already = self
+            .dnd
+            .x11_source
+            .as_ref()
+            .is_some_and(|s| s.wayland_started);
+        if !already && !atoms.is_empty() {
+            self.start_wayland_source_from_atoms(atoms, server_state);
+        } else {
+            self.send_source_status();
+        }
+    }
+
+    fn handle_source_position(&mut self, data: [u32; 5]) {
+        let owner = x::Window::new(data[0]);
+        let Some(source) = self.dnd.x11_source.as_mut() else {
+            return;
+        };
+        if source.owner != owner {
+            return;
+        }
+        let pos = (
+            (data[2] >> 16) as u16 as i16,
+            (data[2] & 0xffff) as u16 as i16,
+        );
+        source.last_pos = pos;
+        source.timestamp = data[3];
+        source.last_action = x::Atom::new(data[4]);
+        self.send_source_status();
+    }
+
+    fn handle_source_leave(&mut self, data: [u32; 5], server_state: &mut RealServerState) {
+        let owner = x::Window::new(data[0]);
+        let Some(source) = self.dnd.x11_source.as_ref() else {
+            return;
+        };
+        if source.owner != owner {
+            return;
+        }
+        debug!("X11 XDND source sent XdndLeave");
+        if !source.wayland_started {
+            self.end_x11_drag(server_state);
+        }
+    }
+
+    fn handle_source_drop(&mut self, data: [u32; 5], server_state: &mut RealServerState) {
+        let owner = x::Window::new(data[0]);
+        let Some(source) = self.dnd.x11_source.as_mut() else {
+            return;
+        };
+        if source.owner != owner {
+            return;
+        }
+        source.dropped = true;
+        source.timestamp = data[2];
+        source.deadline = Some(Instant::now() + Duration::from_secs(5));
+        let Some(target) = self.dnd.x11_target.as_mut() else {
+            if source.wayland_finished {
+                let success = source.wayland_accepted;
+                self.finish_x11_source(server_state, success);
+            }
+            return;
+        };
+        if target.accepted && !target.dropped {
+            if let Some(proxy) = self.dnd.proxy {
+                let t = Target {
+                    window: target.window,
+                    dest: target.dest,
+                    version: target.version,
+                };
+                let timestamp = data[2];
+                target.dropped = true;
+                send_xdnd(
+                    &self.connection,
+                    proxy,
+                    &t,
+                    self.atoms.xdnd_drop,
+                    [0, timestamp, 0, 0],
+                );
+            }
+        } else {
+            self.finish_x11_source(server_state, false);
+        }
+    }
+
+    fn handle_source_target(&mut self, mime: Option<String>) {
+        if let Some(source) = self.dnd.x11_source.as_mut() {
+            source.wayland_accepted = mime.is_some();
+        }
+        debug!("Wayland target accepts: {mime:?}");
+        self.send_source_status();
+    }
+
+    fn handle_source_cancelled(&mut self, server_state: &mut RealServerState) {
+        if self.dnd.x11_source.is_none() {
+            return;
+        }
+        // A client-local drop also emits wl_data_source.cancelled; that is handled through
+        // the forwarded X11 target instead.
+        if self.dnd.x11_target.is_some() {
+            return;
+        }
+        self.finish_x11_source(server_state, false);
+    }
+
+    fn handle_source_dropped(&mut self) {
+        if let Some(source) = self.dnd.x11_source.as_mut() {
+            source.wayland_dropped = true;
+            source.deadline = Some(Instant::now() + Duration::from_secs(5));
+        }
+    }
+
+    fn handle_source_finished(&mut self, server_state: &mut RealServerState) {
+        let Some(source) = self.dnd.x11_source.as_mut() else {
+            return;
+        };
+        source.wayland_finished = true;
+        if self.dnd.x11_target.is_some() {
+            return;
+        }
+        self.finish_x11_source(server_state, true);
+    }
+
+    fn send_forwarded_position(&mut self) {
+        let Some(proxy) = self.dnd.proxy else {
+            return;
+        };
+        let timestamp = self
+            .dnd
+            .x11_source
+            .as_ref()
+            .map(|s| s.timestamp)
+            .unwrap_or(x::CURRENT_TIME);
+        let Some(target) = self.dnd.x11_target.as_mut() else {
+            return;
+        };
+        if target.awaiting_status {
+            target.moved_while_waiting = true;
+            return;
+        }
+        target.awaiting_status = true;
+        target.moved_while_waiting = false;
+        let (x, y) = target.pos;
+        let pos = ((x as u16 as u32) << 16) | (y as u16 as u32);
+        let t = Target {
+            window: target.window,
+            dest: target.dest,
+            version: target.version,
+        };
+        send_xdnd(
+            &self.connection,
+            proxy,
+            &t,
+            self.atoms.xdnd_position,
+            [0, pos, timestamp, self.atoms.xdnd_action_copy.resource_id()],
+        );
+    }
+
+    fn handle_local_position(&mut self, window: x::Window, pos: (i16, i16)) {
+        let Some(source_owner) = self.dnd.x11_source.as_ref().map(|s| s.owner) else {
+            return;
+        };
+        let new_target = self
+            .find_xdnd_target(window, pos)
+            .filter(|t| t.window != source_owner && Some(t.window) != self.dnd.proxy);
+        let Some(new_target) = new_target else {
+            self.handle_local_leave();
+            return;
+        };
+        let same = self
+            .dnd
+            .x11_target
+            .as_ref()
+            .is_some_and(|t| t.window == new_target.window);
+        if !same {
+            let old = self.dnd.x11_target.take();
+            if let (Some(old), Some(proxy)) = (old, self.dnd.proxy) {
+                let t = Target {
+                    window: old.window,
+                    dest: old.dest,
+                    version: old.version,
+                };
+                send_xdnd(&self.connection, proxy, &t, self.atoms.xdnd_leave, [0; 4]);
+            }
+            let Some(proxy) = self.dnd.proxy else {
+                return;
+            };
+            let types: Vec<x::Atom> = self
+                .dnd
+                .x11_source
+                .as_ref()
+                .map(|s| s.mimes.iter().map(|(_, a)| *a).collect())
+                .unwrap_or_default();
+            if types.len() > 3 {
+                let _ = self.connection.send_and_check_request(&x::ChangeProperty {
+                    mode: x::PropMode::Replace,
+                    window: proxy,
+                    property: self.atoms.xdnd_type_list,
+                    r#type: x::ATOM_ATOM,
+                    data: &types,
+                });
+            } else {
+                let _ = self.connection.send_and_check_request(&x::DeleteProperty {
+                    window: proxy,
+                    property: self.atoms.xdnd_type_list,
+                });
+            }
+            send_xdnd(
+                &self.connection,
+                proxy,
+                &new_target,
+                self.atoms.xdnd_enter,
+                xdnd_enter_message(new_target.version, &types),
+            );
+            debug!(
+                "forwarding XDND drag to X11 target {:?} (version {})",
+                new_target.window, new_target.version
+            );
+            self.dnd.x11_target = Some(ForwardedTarget {
+                window: new_target.window,
+                dest: new_target.dest,
+                version: new_target.version,
+                awaiting_status: false,
+                moved_while_waiting: false,
+                accepted: false,
+                dropped: false,
+                pos,
+            });
+        } else if let Some(target) = self.dnd.x11_target.as_mut() {
+            target.pos = pos;
+        }
+        self.send_forwarded_position();
+    }
+
+    fn handle_local_leave(&mut self) {
+        let old = self.dnd.x11_target.take();
+        if let (Some(old), Some(proxy)) = (old, self.dnd.proxy) {
+            let t = Target {
+                window: old.window,
+                dest: old.dest,
+                version: old.version,
+            };
+            send_xdnd(&self.connection, proxy, &t, self.atoms.xdnd_leave, [0; 4]);
+        }
+        self.send_source_status();
+    }
+
+    fn handle_local_drop(&mut self, server_state: &mut RealServerState) {
+        let Some(target) = self.dnd.x11_target.as_mut() else {
+            return;
+        };
+        if target.dropped {
+            return;
+        }
+        if !target.accepted {
+            self.finish_x11_source(server_state, false);
+            return;
+        }
+        let Some(proxy) = self.dnd.proxy else {
+            return;
+        };
+        let timestamp = self
+            .dnd
+            .x11_source
+            .as_ref()
+            .map(|s| s.timestamp)
+            .unwrap_or(x::CURRENT_TIME);
+        let t = Target {
+            window: target.window,
+            dest: target.dest,
+            version: target.version,
+        };
+        target.dropped = true;
+        send_xdnd(
+            &self.connection,
+            proxy,
+            &t,
+            self.atoms.xdnd_drop,
+            [0, timestamp, 0, 0],
+        );
+    }
+
+    fn handle_forwarded_status(&mut self, data: [u32; 5]) {
+        let Some(target) = self.dnd.x11_target.as_mut() else {
+            return;
+        };
+        if target.window.resource_id() != data[0] {
+            return;
+        }
+        target.awaiting_status = false;
+        target.accepted = data[1] & 1 != 0;
+        let moved = target.moved_while_waiting;
+        if moved {
+            self.send_forwarded_position();
+        }
+        self.send_source_status();
+    }
+
+    fn handle_forwarded_finished(&mut self, data: [u32; 5], server_state: &mut RealServerState) {
+        let Some(target) = self.dnd.x11_target.as_ref() else {
+            return;
+        };
+        if target.window.resource_id() != data[0] {
+            return;
+        }
+        let success = data[1] & 1 != 0;
+        if self.dnd.x11_source.is_some() {
+            self.finish_x11_source(server_state, success);
+        } else {
+            self.end_x11_drag(server_state);
+        }
+    }
+
+    fn handle_xfixes_xdnd(
+        &mut self,
+        event: &xcb::xfixes::SelectionNotifyEvent,
+        server_state: &mut RealServerState,
+    ) {
+        match event.subtype() {
+            xcb::xfixes::SelectionEvent::SetSelectionOwner => {
+                let owner = event.owner();
+                if owner == x::WINDOW_NONE {
+                    if self.dnd.x11_source.is_some() {
+                        self.end_x11_drag(server_state);
+                    }
+                    return;
+                }
+                if self.dnd.is_internal_window(owner) || owner == self.wm_window {
+                    return;
+                }
+                if let Some(source) = self.dnd.x11_source.as_mut()
+                    && source.owner == owner
+                {
+                    source.timestamp = event.timestamp();
+                    return;
+                }
+                self.start_x11_source(owner, event.timestamp(), server_state);
+            }
+            xcb::xfixes::SelectionEvent::SelectionWindowDestroy
+            | xcb::xfixes::SelectionEvent::SelectionClientClose => {
+                if self
+                    .dnd
+                    .x11_source
+                    .as_ref()
+                    .is_some_and(|s| s.owner == event.owner() || event.owner() == x::WINDOW_NONE)
+                {
+                    self.end_x11_drag(server_state);
+                }
+            }
+        }
+    }
+
+    fn handle_dnd_selection_notify(
+        &mut self,
+        event: &x::SelectionNotifyEvent,
+        server_state: &mut RealServerState,
+    ) {
+        if event.requestor() != self.dnd.x11_window {
+            return;
+        }
+        if event.target() == self.atoms.targets {
+            if event.property() == x::ATOM_NONE {
+                debug!("XdndSelection TARGETS request refused");
+                return;
+            }
+            match self
+                .connection
+                .wait_for_reply(self.connection.send_request(&x::GetProperty {
+                    delete: true,
+                    window: self.dnd.x11_window,
+                    property: event.property(),
+                    r#type: x::ATOM_ANY,
+                    long_offset: 0,
+                    long_length: 4096,
+                })) {
+                Ok(reply) => {
+                    let atoms: Vec<x::Atom> = reply
+                        .value::<u32>()
+                        .iter()
+                        .map(|a| x::Atom::new(*a))
+                        .collect();
+                    self.start_wayland_source_from_atoms(atoms, server_state);
+                }
+                Err(e) => warn!("Failed to read XdndSelection targets: {e:?}"),
+            }
+        } else if event.property() == x::ATOM_NONE {
+            if let Some(selection) = self
+                .dnd
+                .x11_source
+                .as_ref()
+                .and_then(|s| s.selection.clone())
+            {
+                selection.fail_pending();
+            }
+        } else if let Some(selection) = self
+            .dnd
+            .x11_source
+            .as_ref()
+            .and_then(|s| s.selection.clone())
+        {
+            selection.handle_notify_target(event.target());
+        }
     }
 
     /// XDND replies from the target and data requests for XdndSelection.
@@ -434,44 +1220,72 @@ impl XState {
         server_state: &mut RealServerState,
     ) -> bool {
         match event {
-            xcb::Event::X(x::Event::ClientMessage(e)) if e.window() == self.dnd.window => {
+            xcb::Event::XFixes(xcb::xfixes::Event::SelectionNotify(e))
+                if e.selection() == self.atoms.xdnd_selection =>
+            {
+                self.handle_xfixes_xdnd(e, server_state);
+                true
+            }
+            xcb::Event::X(x::Event::ClientMessage(e))
+                if e.window() == self.dnd.window || Some(e.window()) == self.dnd.proxy =>
+            {
                 let x::ClientMessageData::Data32(data) = e.data() else {
                     return true;
                 };
-                let Some(drag) = &mut self.dnd.drag else {
-                    return true;
-                };
-                if drag.target.as_ref().map(|t| t.window.resource_id()) != Some(data[0]) {
-                    return true;
+                if e.window() == self.dnd.window {
+                    let Some(drag) = &mut self.dnd.drag else {
+                        return true;
+                    };
+                    if drag.target.as_ref().map(|t| t.window.resource_id()) != Some(data[0]) {
+                        return true;
+                    }
+                    if e.r#type() == self.atoms.xdnd_status {
+                        let accepted = data[1] & 1 != 0;
+                        drag.awaiting_status = false;
+                        if accepted != drag.accepted && !drag.dropped {
+                            drag.accepted = accepted;
+                            let mime = accepted.then(|| drag.mimes[0].0.clone());
+                            debug!("XDND target accepts: {mime:?}");
+                            drag.offer.accept_mime_type(drag.offer.serial, mime);
+                            drag.offer.set_actions(
+                                if accepted {
+                                    DndAction::Copy
+                                } else {
+                                    DndAction::empty()
+                                },
+                                DndAction::Copy,
+                            );
+                        }
+                        if drag.moved_while_waiting && !drag.dropped {
+                            self.send_position();
+                        }
+                    } else if e.r#type() == self.atoms.xdnd_finished {
+                        debug!("XDND finished");
+                        if drag.dropped {
+                            drag.offer.finish();
+                        }
+                        self.end_drag();
+                    }
+                    server_state.flush_wayland();
+                } else {
+                    match e.r#type() {
+                        t if t == self.atoms.xdnd_enter => {
+                            self.handle_source_enter(data, server_state)
+                        }
+                        t if t == self.atoms.xdnd_position => self.handle_source_position(data),
+                        t if t == self.atoms.xdnd_leave => {
+                            self.handle_source_leave(data, server_state)
+                        }
+                        t if t == self.atoms.xdnd_drop => {
+                            self.handle_source_drop(data, server_state)
+                        }
+                        t if t == self.atoms.xdnd_status => self.handle_forwarded_status(data),
+                        t if t == self.atoms.xdnd_finished => {
+                            self.handle_forwarded_finished(data, server_state)
+                        }
+                        _ => {}
+                    }
                 }
-                if e.r#type() == self.atoms.xdnd_status {
-                    let accepted = data[1] & 1 != 0;
-                    drag.awaiting_status = false;
-                    if accepted != drag.accepted && !drag.dropped {
-                        drag.accepted = accepted;
-                        let mime = accepted.then(|| drag.mimes[0].0.clone());
-                        debug!("XDND target accepts: {mime:?}");
-                        drag.offer.accept_mime_type(drag.offer.serial, mime);
-                        drag.offer.set_actions(
-                            if accepted {
-                                DndAction::Copy
-                            } else {
-                                DndAction::empty()
-                            },
-                            DndAction::Copy,
-                        );
-                    }
-                    if drag.moved_while_waiting && !drag.dropped {
-                        self.send_position();
-                    }
-                } else if e.r#type() == self.atoms.xdnd_finished {
-                    debug!("XDND finished");
-                    if drag.dropped {
-                        drag.offer.finish();
-                    }
-                    self.end_drag();
-                }
-                server_state.flush_wayland();
                 true
             }
             xcb::Event::X(x::Event::SelectionRequest(e))
@@ -505,6 +1319,7 @@ impl XState {
                 if e.property() == x::ATOM_NONE {
                     debug!("XDND selection conversion was refused");
                 }
+                self.handle_dnd_selection_notify(e, server_state);
                 true
             }
             _ => false,
@@ -512,15 +1327,25 @@ impl XState {
     }
 
     /// Drop a drag whose XDND target never sent XdndFinished after the drop.
-    pub(super) fn handle_dnd_timeouts(&mut self) {
+    pub(super) fn handle_dnd_timeouts(&mut self, server_state: &mut RealServerState) {
+        let now = Instant::now();
         let expired = self
             .dnd
             .drag
             .as_ref()
-            .is_some_and(|d| d.drop_deadline.is_some_and(|t| Instant::now() >= t));
+            .is_some_and(|d| d.drop_deadline.is_some_and(|t| now >= t));
         if expired {
             warn!("XDND target timed out after drop; ending drag");
             self.end_drag();
+        }
+        let x11_expired = self
+            .dnd
+            .x11_source
+            .as_ref()
+            .is_some_and(|s| s.deadline.is_some_and(|t| now >= t));
+        if x11_expired {
+            warn!("X11 XDND drag timed out");
+            self.finish_x11_source(server_state, false);
         }
     }
 
@@ -531,25 +1356,39 @@ impl XState {
             .drag
             .as_ref()
             .and_then(|d| d.drop_deadline)
-            .or_else(|| self.dnd.incr.as_ref().and_then(|i| i.deadline()));
+            .or_else(|| self.dnd.incr.as_ref().and_then(|i| i.deadline()))
+            .or_else(|| self.dnd.x11_source.as_ref().and_then(|s| s.deadline));
         deadline.map(|d| d.saturating_duration_since(Instant::now()))
     }
 
-    /// Progress an outgoing XDND INCR transfer on PropertyNotify(Delete).
+    /// Progress an outgoing XDND INCR transfer on PropertyNotify(Delete), or receive
+    /// X11->Wayland XdndSelection INCR data on PropertyNotify(NewValue).
     pub(super) fn handle_dnd_property_change(&mut self, event: &x::PropertyNotifyEvent) -> bool {
-        if event.state() != x::Property::Delete {
-            return false;
+        match event.state() {
+            x::Property::Delete => {
+                let Some(incr) = self.dnd.incr.as_mut() else {
+                    return false;
+                };
+                if !incr.check_for_incr(event, &self.connection) {
+                    return false;
+                }
+                if incr.is_done() {
+                    self.dnd.incr = None;
+                }
+                true
+            }
+            x::Property::NewValue => {
+                if let Some(selection) = self
+                    .dnd
+                    .x11_source
+                    .as_ref()
+                    .and_then(|s| s.selection.clone())
+                {
+                    return selection.check_for_incr_event(event);
+                }
+                false
+            }
         }
-        let Some(incr) = self.dnd.incr.as_mut() else {
-            return false;
-        };
-        if !incr.check_for_incr(event, &self.connection) {
-            return false;
-        }
-        if incr.is_done() {
-            self.dnd.incr = None;
-        }
-        true
     }
 
     pub(super) fn handle_dnd_incr_timeout(&mut self) {
@@ -562,7 +1401,7 @@ impl XState {
     fn convert_dnd(
         &mut self,
         e: &x::SelectionRequestEvent,
-        server_state: &RealServerState,
+        server_state: &mut RealServerState,
     ) -> x::Atom {
         let Some(drag) = &self.dnd.drag else {
             return x::ATOM_NONE;
@@ -571,15 +1410,6 @@ impl XState {
             e.target()
         } else {
             e.property()
-        };
-        let write = |r#type: x::Atom, data: &[u8]| {
-            self.connection.send_and_check_request(&x::ChangeProperty {
-                mode: x::PropMode::Replace,
-                window: e.requestor(),
-                property,
-                r#type,
-                data,
-            })
         };
         if e.target() == self.atoms.targets {
             let mut atoms: Vec<x::Atom> = drag.mimes.iter().map(|(_, a)| *a).collect();
@@ -599,8 +1429,22 @@ impl XState {
                     x::ATOM_NONE
                 }
             }
-        } else if let Some((mime, _)) = drag.mimes.iter().find(|(_, a)| *a == e.target()) {
-            let data = server_state.receive_dnd(&drag.offer, mime.clone());
+        } else if let Some(mime) = drag
+            .mimes
+            .iter()
+            .find(|(_, a)| *a == e.target())
+            .map(|(mime, _)| mime.clone())
+        {
+            if let Some(drag) = self.dnd.drag.as_mut() {
+                drag.offer
+                    .accept_mime_type(drag.offer.serial, Some(mime.clone()));
+                drag.offer.set_actions(DndAction::Copy, DndAction::Copy);
+            }
+            server_state.flush_wayland();
+            let data = match &self.dnd.drag {
+                Some(drag) => server_state.receive_dnd(&drag.offer, mime),
+                None => return x::ATOM_NONE,
+            };
             if data.len() > self.max_req_bytes {
                 match WaylandIncrInfo::start(
                     &self.connection,
@@ -625,7 +1469,13 @@ impl XState {
                     }
                 }
             } else {
-                match write(e.target(), &data) {
+                match self.connection.send_and_check_request(&x::ChangeProperty {
+                    mode: x::PropMode::Replace,
+                    window: e.requestor(),
+                    property,
+                    r#type: e.target(),
+                    data: &data,
+                }) {
                     Ok(()) => property,
                     Err(err) => {
                         warn!("Failed to write dropped data: {err:?}");

@@ -70,6 +70,46 @@ impl X11Selection for Selection {
 }
 
 impl Selection {
+    pub(super) fn new_xdnd(
+        connection: Rc<xcb::Connection>,
+        window: x::Window,
+        selection: x::Atom,
+        selection_time: u32,
+        incr: x::Atom,
+        targets: Vec<(String, x::Atom, x::Atom)>,
+    ) -> Self {
+        let mimes = targets
+            .into_iter()
+            .map(|(name, target, property)| SelectionTargetId {
+                name,
+                target,
+                property,
+                source: None,
+            })
+            .collect();
+        Self {
+            mimes,
+            connection,
+            window,
+            pending: RefCell::default(),
+            selection,
+            selection_time,
+            incr,
+        }
+    }
+
+    pub(super) fn handle_notify_target(&self, target: x::Atom) {
+        self.handle_notify(target);
+    }
+
+    pub(super) fn fail_pending(&self) {
+        self.next_conversion();
+    }
+
+    pub(super) fn check_for_incr_event(&self, event: &x::PropertyNotifyEvent) -> bool {
+        self.check_for_incr(event)
+    }
+
     /// Finish handling the current pending selection (if any) and queue the next one (if any).
     ///
     /// Regardless of whether the selection conversion succeeds or fails, this function must be

@@ -8,8 +8,10 @@ use wayland_client::protocol::wl_seat::WlSeat;
 use wayland_client::{Proxy, QueueHandle};
 
 use smithay_client_toolkit::data_device_manager::{
-    DataDeviceManagerState, data_device::DataDevice,
-    data_offer::SelectionOffer as WlSelectionOffer, data_source::CopyPasteSource,
+    DataDeviceManagerState, WritePipe,
+    data_device::DataDevice,
+    data_offer::SelectionOffer as WlSelectionOffer,
+    data_source::{CopyPasteSource, DragSource},
 };
 use smithay_client_toolkit::primary_selection::PrimarySelectionManagerState;
 use smithay_client_toolkit::primary_selection::device::PrimarySelectionDevice;
@@ -17,9 +19,15 @@ use smithay_client_toolkit::primary_selection::offer::PrimarySelectionOffer;
 use smithay_client_toolkit::primary_selection::selection::PrimarySelectionSource;
 use std::rc::{Rc, Weak};
 
+struct X11DndSource<S: X11Selection> {
+    _source: DragSource,
+    selection: Weak<S>,
+}
+
 pub(super) struct SelectionStates<S: X11Selection> {
     clipboard: Option<SelectionState<S, Clipboard>>,
     primary: Option<SelectionState<S, Primary>>,
+    dnd: Option<X11DndSource<S>>,
 }
 
 impl<S: X11Selection> SelectionStates<S> {
@@ -35,6 +43,7 @@ impl<S: X11Selection> SelectionStates<S> {
                 .inspect_err(|_| info!("Primary selection unsupported."))
                 .ok()
                 .map(SelectionState::new),
+            dnd: None,
         }
     }
 
@@ -45,6 +54,43 @@ impl<S: X11Selection> SelectionStates<S> {
 
         if let Some(d) = &mut self.primary {
             d.device = Some(d.manager.get_selection_device(qh, seat));
+        }
+    }
+
+    /// Create a wl_data_source for an X11 drag and start it on the host compositor.
+    pub(super) fn start_dnd_source(
+        &mut self,
+        qh: &QueueHandle<MyWorld>,
+        mimes: Vec<String>,
+        serial: u32,
+        surface: &wayland_client::protocol::wl_surface::WlSurface,
+        selection: Weak<S>,
+    ) -> Option<wayland_client::protocol::wl_data_source::WlDataSource> {
+        let state = self.clipboard.as_ref()?;
+        let device = state.device.as_ref()?;
+        let source = state.manager.create_drag_and_drop_source(
+            qh,
+            mimes,
+            wayland_client::protocol::wl_data_device_manager::DndAction::Copy,
+        );
+        source.start_drag(device, surface, None, serial);
+        let inner = source.inner().clone();
+        self.dnd = Some(X11DndSource {
+            _source: source,
+            selection,
+        });
+        Some(inner)
+    }
+
+    pub(super) fn end_dnd_source(&mut self) {
+        self.dnd = None;
+    }
+
+    pub(super) fn write_dnd(&self, mime: &str, pipe: WritePipe) {
+        if let Some(dnd) = &self.dnd
+            && let Some(selection) = dnd.selection.upgrade()
+        {
+            selection.write_to(mime, pipe);
         }
     }
 }
@@ -74,6 +120,12 @@ impl<S: X11Selection> InnerServerState<S> {
     pub(super) fn handle_selection_events(&mut self) {
         self.handle_impl::<Clipboard>();
         self.handle_impl::<Primary>();
+    }
+
+    pub(super) fn handle_dnd_selection_requests(&mut self) {
+        for (mime, pipe) in std::mem::take(&mut self.world.x11_dnd.requests) {
+            self.selection_states.write_dnd(&mime, pipe);
+        }
     }
 
     fn handle_impl<T: SelectionType>(&mut self) {

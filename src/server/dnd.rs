@@ -4,13 +4,25 @@ use super::clientside::WlDndEvent;
 use super::event::SurfaceScaleFactor;
 use crate::X11Selection;
 use hecs::Entity;
-use log::warn;
+use log::{debug, warn};
 use rustix::event::{PollFd, PollFlags, poll};
 use smithay_client_toolkit::data_device_manager::ReadPipe;
 use smithay_client_toolkit::data_device_manager::data_offer::DragOffer;
 use std::io::Read;
 use wayland_client::Proxy;
+use wayland_client::protocol::wl_data_device_manager::DndAction;
 use xcb::x;
+
+/// Serial and surface of the most recent pointer/touch press, used to start a Wayland drag
+/// when an X11 client begins an XDND drag.
+#[derive(Clone)]
+pub(crate) struct LastPress {
+    pub serial: u32,
+    pub surface: wayland_client::protocol::wl_surface::WlSurface,
+    pub seat: Option<wayland_client::protocol::wl_seat::WlSeat>,
+    pub touch: bool,
+    pub touch_id: Option<i32>,
+}
 
 /// A Wayland drag over one of our X windows, in X root coordinates.
 pub enum DndEvent {
@@ -26,6 +38,25 @@ pub enum DndEvent {
     },
     Leave,
     Drop(DragOffer),
+    /// Events from our own wl_data_source while an X11 drag is active.
+    SourceTarget(Option<String>),
+    SourceCancelled,
+    SourceDropped,
+    SourceFinished,
+    SourceAction(DndAction),
+    /// Our Wayland drag source hovering one of our own Xwayland windows (X11 target).
+    LocalEnter {
+        window: x::Window,
+        x: i16,
+        y: i16,
+    },
+    LocalMotion {
+        window: x::Window,
+        x: i16,
+        y: i16,
+    },
+    LocalLeave,
+    LocalDrop,
 }
 
 /// Read a Wayland transfer to the end, giving up if the source goes quiet: a stuck source
@@ -113,9 +144,102 @@ impl<S: X11Selection> InnerServerState<S> {
                         out.push(DndEvent::Drop(offer));
                     }
                 }
+                WlDndEvent::LocalEnter { surface, x, y } => {
+                    self.x11_dnd_surface = surface;
+                    if let Some((window, x, y)) = self
+                        .x11_dnd_surface
+                        .and_then(|e| self.dnd_root_pos(e, x, y))
+                    {
+                        out.push(DndEvent::LocalEnter { window, x, y });
+                    }
+                }
+                WlDndEvent::LocalMotion(x, y) => {
+                    if let Some((window, x, y)) = self
+                        .x11_dnd_surface
+                        .and_then(|e| self.dnd_root_pos(e, x, y))
+                    {
+                        out.push(DndEvent::LocalMotion { window, x, y });
+                    }
+                }
+                WlDndEvent::LocalLeave => {
+                    if self.x11_dnd_surface.take().is_some() {
+                        out.push(DndEvent::LocalLeave);
+                    }
+                }
+                WlDndEvent::LocalDrop => {
+                    if self.x11_dnd_surface.take().is_some() {
+                        out.push(DndEvent::LocalDrop);
+                    }
+                }
             }
         }
+        let state = &mut self.world.x11_dnd;
+        if let Some(target) = state.target.take() {
+            out.push(DndEvent::SourceTarget(target));
+        }
+        if state.cancelled {
+            state.cancelled = false;
+            out.push(DndEvent::SourceCancelled);
+        }
+        if state.dropped {
+            state.dropped = false;
+            out.push(DndEvent::SourceDropped);
+        }
+        if state.finished {
+            state.finished = false;
+            out.push(DndEvent::SourceFinished);
+        }
+        if let Some(action) = state.action.take() {
+            out.push(DndEvent::SourceAction(action));
+        }
         out
+    }
+
+    pub(crate) fn start_x11_dnd(
+        &mut self,
+        mimes: Vec<String>,
+        selection: std::rc::Weak<S>,
+    ) -> bool {
+        let Some(press) = self.last_press.clone() else {
+            warn!("Cannot start Wayland drag for X11 source: no recent pointer/touch press");
+            return false;
+        };
+        if let Some(seat) = &press.seat {
+            debug!(
+                "using press serial {} from seat {:?}",
+                press.serial,
+                seat.id()
+            );
+        }
+        let Some(source) = self.selection_states.start_dnd_source(
+            &self.qh,
+            mimes,
+            press.serial,
+            &press.surface,
+            selection,
+        ) else {
+            warn!("Could not start Wayland drag: data device unavailable");
+            return false;
+        };
+        self.world.x11_dnd_source = Some(source);
+        self.world.x11_dnd = Default::default();
+        self.world.local_dnd = false;
+        self.x11_dnd_surface = None;
+        debug!(
+            "started Wayland drag source (serial {}, touch {})",
+            press.serial, press.touch
+        );
+        true
+    }
+
+    pub(crate) fn end_x11_dnd(&mut self) {
+        if self.world.x11_dnd_source.take().is_some() {
+            debug!("ended Wayland drag source");
+        }
+        self.selection_states.end_dnd_source();
+        self.world.x11_dnd = Default::default();
+        self.world.local_dnd = false;
+        self.x11_dnd_surface = None;
     }
 
     pub(crate) fn receive_dnd(&self, offer: &DragOffer, mime: String) -> Vec<u8> {

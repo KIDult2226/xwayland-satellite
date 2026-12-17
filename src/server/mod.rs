@@ -494,6 +494,8 @@ pub struct InnerServerState<S: X11Selection> {
     new_scale: Option<f64>,
     current_scale: f64,
     dnd_surface: Option<Entity>,
+    x11_dnd_surface: Option<Entity>,
+    pub(crate) last_press: Option<dnd::LastPress>,
 }
 
 impl<S: X11Selection> ServerState<NoConnection<S>> {
@@ -604,6 +606,8 @@ impl<S: X11Selection> ServerState<NoConnection<S>> {
             new_scale: None,
             current_scale: 1.0,
             dnd_surface: None,
+            x11_dnd_surface: None,
+            last_press: None,
             decoration_manager,
             world,
         };
@@ -776,6 +780,7 @@ impl<C: XConnection> ServerState<C> {
         }
 
         self.handle_selection_events();
+        self.handle_dnd_selection_requests();
         self.handle_activations();
         if let Err(e) = self.queue.flush() {
             match e {

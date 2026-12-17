@@ -19,10 +19,10 @@ use smithay_client_toolkit::{
 use std::sync::{Mutex, OnceLock, mpsc};
 use wayland_client::protocol::{
     wl_buffer::WlBuffer, wl_callback::WlCallback, wl_compositor::WlCompositor,
-    wl_keyboard::WlKeyboard, wl_output::WlOutput, wl_pointer::WlPointer, wl_region::WlRegion,
-    wl_registry::WlRegistry, wl_seat::WlSeat, wl_shm::WlShm, wl_shm_pool::WlShmPool,
-    wl_subcompositor::WlSubcompositor, wl_subsurface::WlSubsurface, wl_surface::WlSurface,
-    wl_touch::WlTouch,
+    wl_data_device_manager::DndAction, wl_data_source::WlDataSource, wl_keyboard::WlKeyboard,
+    wl_output::WlOutput, wl_pointer::WlPointer, wl_region::WlRegion, wl_registry::WlRegistry,
+    wl_seat::WlSeat, wl_shm::WlShm, wl_shm_pool::WlShmPool, wl_subcompositor::WlSubcompositor,
+    wl_subsurface::WlSubsurface, wl_surface::WlSurface, wl_touch::WlTouch,
 };
 use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle, delegate_noop, event_created_child,
@@ -122,14 +122,41 @@ pub(super) struct MyWorld {
     pub primary: SelectionEvents<PrimarySelectionOffer>,
     pub pending_activations: Vec<(xcb::x::Window, String)>,
     pub dnd: Vec<WlDndEvent>,
+    pub x11_dnd_source: Option<WlDataSource>,
+    pub x11_dnd: X11DndState,
+    pub local_dnd: bool,
+}
+
+/// Events for an X11-originated drag that we are driving as a Wayland source.
+#[derive(Default)]
+pub(crate) struct X11DndState {
+    pub target: Option<Option<String>>,
+    pub cancelled: bool,
+    pub dropped: bool,
+    pub finished: bool,
+    pub action: Option<DndAction>,
+    pub requests: Vec<(
+        String,
+        smithay_client_toolkit::data_device_manager::WritePipe,
+    )>,
 }
 
 /// Wayland drag-and-drop events over our surfaces, bridged to XDND by XState.
 pub(crate) enum WlDndEvent {
+    /// A drag from another Wayland client entered one of our X windows (W->X).
     Enter(DragOffer),
     Motion(f64, f64),
     Leave,
     Drop(DragOffer),
+    /// Our own Wayland drag source is over one of our X windows (X->W local target).
+    LocalEnter {
+        surface: Option<Entity>,
+        x: f64,
+        y: f64,
+    },
+    LocalMotion(f64, f64),
+    LocalLeave,
+    LocalDrop,
 }
 
 impl MyWorld {
@@ -145,7 +172,16 @@ impl MyWorld {
             primary: Default::default(),
             pending_activations: Vec::new(),
             dnd: Vec::new(),
+            x11_dnd_source: None,
+            x11_dnd: Default::default(),
+            local_dnd: false,
         }
+    }
+
+    fn is_x11_dnd_source(&self, source: &WlDataSource) -> bool {
+        self.x11_dnd_source
+            .as_ref()
+            .is_some_and(|s| s.id() == source.id())
     }
 }
 
@@ -467,6 +503,9 @@ impl DataDeviceHandler for MyWorld {
         let data: &DataDeviceData = data_device.data().unwrap();
         if let Some(offer) = data.drag_offer() {
             self.dnd.push(WlDndEvent::Drop(offer));
+        } else if self.local_dnd || self.x11_dnd_source.is_some() {
+            self.local_dnd = false;
+            self.dnd.push(WlDndEvent::LocalDrop);
         }
     }
 
@@ -474,20 +513,31 @@ impl DataDeviceHandler for MyWorld {
         &mut self,
         _: &wayland_client::Connection,
         _: &wayland_client::QueueHandle<Self>,
-        _: &wayland_client::protocol::wl_data_device::WlDataDevice,
+        data_device: &wayland_client::protocol::wl_data_device::WlDataDevice,
         x: f64,
         y: f64,
     ) {
-        self.dnd.push(WlDndEvent::Motion(x, y));
+        let data: &DataDeviceData = data_device.data().unwrap();
+        if data.drag_offer().is_none() && self.local_dnd {
+            self.dnd.push(WlDndEvent::LocalMotion(x, y));
+        } else if data.drag_offer().is_some() {
+            self.dnd.push(WlDndEvent::Motion(x, y));
+        }
     }
 
     fn leave(
         &mut self,
         _: &wayland_client::Connection,
         _: &wayland_client::QueueHandle<Self>,
-        _: &wayland_client::protocol::wl_data_device::WlDataDevice,
+        data_device: &wayland_client::protocol::wl_data_device::WlDataDevice,
     ) {
-        self.dnd.push(WlDndEvent::Leave);
+        let data: &DataDeviceData = data_device.data().unwrap();
+        if data.drag_offer().is_none() && self.local_dnd {
+            self.local_dnd = false;
+            self.dnd.push(WlDndEvent::LocalLeave);
+        } else {
+            self.dnd.push(WlDndEvent::Leave);
+        }
     }
 
     fn enter(
@@ -495,13 +545,20 @@ impl DataDeviceHandler for MyWorld {
         _: &wayland_client::Connection,
         _: &wayland_client::QueueHandle<Self>,
         data_device: &wayland_client::protocol::wl_data_device::WlDataDevice,
-        _: f64,
-        _: f64,
-        _: &wayland_client::protocol::wl_surface::WlSurface,
+        x: f64,
+        y: f64,
+        surface: &wayland_client::protocol::wl_surface::WlSurface,
     ) {
         let data: &DataDeviceData = data_device.data().unwrap();
         if let Some(offer) = data.drag_offer() {
             self.dnd.push(WlDndEvent::Enter(offer));
+        } else {
+            self.local_dnd = true;
+            self.dnd.push(WlDndEvent::LocalEnter {
+                surface: surface.data::<Entity>().copied(),
+                x,
+                y,
+            });
         }
     }
 }
@@ -511,54 +568,74 @@ impl DataSourceHandler for MyWorld {
         &mut self,
         _: &wayland_client::Connection,
         _: &wayland_client::QueueHandle<Self>,
-        _: &wayland_client::protocol::wl_data_source::WlDataSource,
+        source: &wayland_client::protocol::wl_data_source::WlDataSource,
         mime: String,
         fd: smithay_client_toolkit::data_device_manager::WritePipe,
     ) {
-        self.clipboard.requests.push((mime, fd));
+        if self.is_x11_dnd_source(source) {
+            self.x11_dnd.requests.push((mime, fd));
+        } else {
+            self.clipboard.requests.push((mime, fd));
+        }
     }
 
     fn cancelled(
         &mut self,
         _: &wayland_client::Connection,
         _: &wayland_client::QueueHandle<Self>,
-        _: &wayland_client::protocol::wl_data_source::WlDataSource,
+        source: &wayland_client::protocol::wl_data_source::WlDataSource,
     ) {
-        self.clipboard.cancelled = true;
+        if self.is_x11_dnd_source(source) {
+            self.x11_dnd.cancelled = true;
+        } else {
+            self.clipboard.cancelled = true;
+        }
     }
 
     fn action(
         &mut self,
         _: &wayland_client::Connection,
         _: &wayland_client::QueueHandle<Self>,
-        _: &wayland_client::protocol::wl_data_source::WlDataSource,
-        _: wayland_client::protocol::wl_data_device_manager::DndAction,
+        source: &wayland_client::protocol::wl_data_source::WlDataSource,
+        action: wayland_client::protocol::wl_data_device_manager::DndAction,
     ) {
+        if self.is_x11_dnd_source(source) {
+            self.x11_dnd.action = Some(action);
+        }
     }
 
     fn dnd_finished(
         &mut self,
         _: &wayland_client::Connection,
         _: &wayland_client::QueueHandle<Self>,
-        _: &wayland_client::protocol::wl_data_source::WlDataSource,
+        source: &wayland_client::protocol::wl_data_source::WlDataSource,
     ) {
+        if self.is_x11_dnd_source(source) {
+            self.x11_dnd.finished = true;
+        }
     }
 
     fn dnd_dropped(
         &mut self,
         _: &wayland_client::Connection,
         _: &wayland_client::QueueHandle<Self>,
-        _: &wayland_client::protocol::wl_data_source::WlDataSource,
+        source: &wayland_client::protocol::wl_data_source::WlDataSource,
     ) {
+        if self.is_x11_dnd_source(source) {
+            self.x11_dnd.dropped = true;
+        }
     }
 
     fn accept_mime(
         &mut self,
         _: &wayland_client::Connection,
         _: &wayland_client::QueueHandle<Self>,
-        _: &wayland_client::protocol::wl_data_source::WlDataSource,
-        _: Option<String>,
+        source: &wayland_client::protocol::wl_data_source::WlDataSource,
+        mime: Option<String>,
     ) {
+        if self.is_x11_dnd_source(source) {
+            self.x11_dnd.target = Some(mime);
+        }
     }
 }
 

@@ -1806,6 +1806,637 @@ fn drag_from_wayland_incr() {
 }
 
 #[test]
+fn drag_from_x11_to_wayland() {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+    let window = connection.new_window(connection.root, 0, 0, 20, 20, false);
+    let surface = f.map_as_toplevel(&mut connection, window);
+
+    // Press the left pointer button over the X11 window; this serial must be used for
+    // wl_data_device.start_drag.
+    f.testwl.move_pointer_to(surface, 5.0, 5.0);
+    f.wait_and_dispatch();
+    f.testwl.pointer_button(77, 0, 0x110, true);
+    f.wait_and_dispatch();
+
+    let intern = |name: &[u8]| {
+        connection
+            .get_reply(&x::InternAtom {
+                only_if_exists: false,
+                name,
+            })
+            .atom()
+    };
+    let xdnd_selection = intern(b"XdndSelection");
+    let xdnd_aware = intern(b"XdndAware");
+    let xdnd_enter = intern(b"XdndEnter");
+    let xdnd_position = intern(b"XdndPosition");
+    let xdnd_status = intern(b"XdndStatus");
+    let xdnd_finished = intern(b"XdndFinished");
+    let copy = intern(b"XdndActionCopy");
+    let uri_list = intern(b"text/uri-list");
+    let image = intern(b"image/png");
+
+    connection.set_selection_owner(window, xdnd_selection);
+    f.wait_and_dispatch();
+
+    // Satellite asks the X11 source for its TARGETS list.
+    let request = connection.await_selection_request();
+    assert_eq!(request.selection(), xdnd_selection);
+    assert_eq!(request.target(), connection.atoms.targets);
+    connection.set_property(
+        request.requestor(),
+        x::ATOM_ATOM,
+        request.property(),
+        &[uri_list, image],
+    );
+    connection.send_selection_notify(&request);
+    f.wait_and_dispatch();
+
+    // Satellite starts a Wayland drag with the stored press serial.
+    for _ in 0..20 {
+        f.wait_and_dispatch();
+        if f.testwl.drag_started() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(f.testwl.drag_started(), "satellite did not start drag");
+    assert_eq!(f.testwl.drag_serial(), Some(77));
+    let mimes = f.testwl.drag_source_mimes();
+    assert!(mimes.contains(&"text/uri-list".to_string()), "{mimes:?}");
+    assert!(mimes.contains(&"image/png".to_string()), "{mimes:?}");
+
+    // Find satellite's fullscreen XdndAware proxy window.
+    let mut proxy = None;
+    for _ in 0..20 {
+        let tree = connection.get_reply(&x::QueryTree {
+            window: connection.root,
+        });
+        for child in tree.children() {
+            if *child == window || *child == connection.wm_window {
+                continue;
+            }
+            let attrs = connection.get_reply(&x::GetWindowAttributes { window: *child });
+            if attrs.map_state() != x::MapState::Viewable || !attrs.override_redirect() {
+                continue;
+            }
+            let prop = connection.get_reply(&x::GetProperty {
+                delete: false,
+                window: *child,
+                property: xdnd_aware,
+                r#type: x::ATOM_ANY,
+                long_offset: 0,
+                long_length: 1,
+            });
+            if prop.value::<u32>().first() == Some(&5) {
+                proxy = Some(*child);
+                break;
+            }
+        }
+        if proxy.is_some() {
+            break;
+        }
+        f.wait_and_dispatch();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let proxy = proxy.expect("XDND proxy window not found");
+
+    fn send_msg(connection: &Connection, to: x::Window, r#type: x::Atom, data: [u32; 5]) {
+        connection
+            .send_and_check_request(&x::SendEvent {
+                propagate: false,
+                destination: x::SendEventDest::Window(to),
+                event_mask: x::EventMask::empty(),
+                event: &x::ClientMessageEvent::new(to, r#type, x::ClientMessageData::Data32(data)),
+            })
+            .unwrap();
+    }
+    send_msg(
+        &connection,
+        proxy,
+        xdnd_enter,
+        [
+            window.resource_id(),
+            5 << 24,
+            uri_list.resource_id(),
+            image.resource_id(),
+            0,
+        ],
+    );
+    send_msg(
+        &connection,
+        proxy,
+        xdnd_position,
+        [
+            window.resource_id(),
+            0,
+            (5 << 16) | 5,
+            x::CURRENT_TIME,
+            copy.resource_id(),
+        ],
+    );
+    // Expect XdndStatus back at the source window.
+    for _ in 0..20 {
+        f.wait_and_dispatch();
+        if let Some(xcb::Event::X(x::Event::ClientMessage(e))) =
+            connection.poll_for_event().unwrap()
+        {
+            if e.r#type() == xdnd_status {
+                let x::ClientMessageData::Data32(data) = e.data() else {
+                    panic!("status not 32-bit");
+                };
+                assert_eq!(data[0], proxy.resource_id());
+                assert_ne!(data[1] & 1, 0);
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Wayland target accepts a MIME type.
+    f.testwl.drag_source_target(Some("text/uri-list".into()));
+    f.wait_and_dispatch();
+
+    // Target requests the data; satellite converts it from the X11 source.
+    let payload = b"file:///tmp/from-x11.txt\r\n".to_vec();
+    let mut file = f.testwl.drag_source_send_request("text/uri-list");
+    let request = loop {
+        f.wait_and_dispatch();
+        match connection.await_event() {
+            xcb::Event::X(x::Event::SelectionRequest(r)) => break r,
+            xcb::Event::X(x::Event::ClientMessage(_)) => continue,
+            other => panic!("Expected SelectionRequest, got {other:?}"),
+        }
+    };
+    assert_eq!(request.selection(), xdnd_selection);
+    assert_eq!(request.target(), uri_list);
+    connection.set_property(request.requestor(), uri_list, request.property(), &payload);
+    connection.send_selection_notify(&request);
+
+    let mut got = Vec::new();
+    use std::io::Read;
+    for _ in 0..100 {
+        f.wait_and_dispatch();
+        if got.len() < payload.len() {
+            let mut chunk = [0u8; 1024];
+            match file.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => got.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => panic!("read failed: {e}"),
+            }
+        } else {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(got, payload);
+
+    // A second MIME type can be requested from the same X11 source.
+    let image_payload = vec![0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4];
+    let mut image_file = f.testwl.drag_source_send_request("image/png");
+    let request = loop {
+        f.wait_and_dispatch();
+        match connection.await_event() {
+            xcb::Event::X(x::Event::SelectionRequest(r)) => break r,
+            xcb::Event::X(x::Event::ClientMessage(_)) => continue,
+            other => panic!("Expected SelectionRequest, got {other:?}"),
+        }
+    };
+    assert_eq!(request.selection(), xdnd_selection);
+    assert_eq!(request.target(), image);
+    connection.set_property(
+        request.requestor(),
+        image,
+        request.property(),
+        &image_payload,
+    );
+    connection.send_selection_notify(&request);
+    let mut got_image = Vec::new();
+    for _ in 0..100 {
+        f.wait_and_dispatch();
+        if got_image.len() < image_payload.len() {
+            let mut chunk = [0u8; 64];
+            match image_file.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => got_image.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => panic!("read failed: {e}"),
+            }
+        } else {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(got_image, image_payload);
+
+    // Wayland drop and finish are translated to XdndFinished for the X11 source.
+    f.testwl.drag_source_drop_performed();
+    f.testwl.drag_source_finished();
+    for _ in 0..50 {
+        f.wait_and_dispatch();
+        if let Some(xcb::Event::X(x::Event::ClientMessage(e))) =
+            connection.poll_for_event().unwrap()
+        {
+            if e.r#type() == xdnd_finished {
+                let x::ClientMessageData::Data32(data) = e.data() else {
+                    panic!("finished not 32-bit");
+                };
+                assert_eq!(data[0], proxy.resource_id());
+                assert_eq!(data[1] & 1, 1);
+                return;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("did not receive XdndFinished at the X11 source");
+}
+
+#[test]
+fn drag_from_x11_to_x11_target() {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+    let source = connection.new_window(connection.root, 0, 0, 20, 20, false);
+    let source_surface = f.map_as_toplevel(&mut connection, source);
+    let target = connection.new_window(connection.root, 0, 0, 20, 20, false);
+    let target_surface = f.map_as_toplevel(&mut connection, target);
+
+    let intern = |name: &[u8]| {
+        connection
+            .get_reply(&x::InternAtom {
+                only_if_exists: false,
+                name,
+            })
+            .atom()
+    };
+    let xdnd_selection = intern(b"XdndSelection");
+    let xdnd_aware = intern(b"XdndAware");
+    let xdnd_enter = intern(b"XdndEnter");
+    let xdnd_position = intern(b"XdndPosition");
+    let xdnd_status = intern(b"XdndStatus");
+    let xdnd_drop = intern(b"XdndDrop");
+    let xdnd_finished = intern(b"XdndFinished");
+    let copy = intern(b"XdndActionCopy");
+    let uri_list = intern(b"text/uri-list");
+    connection.set_property(target, x::ATOM_ATOM, xdnd_aware, &[5u32]);
+
+    f.testwl.move_pointer_to(source_surface, 5.0, 5.0);
+    f.wait_and_dispatch();
+    f.testwl.pointer_button(91, 0, 0x110, true);
+    f.wait_and_dispatch();
+
+    connection.set_selection_owner(source, xdnd_selection);
+    f.wait_and_dispatch();
+    let request = connection.await_selection_request();
+    assert_eq!(request.selection(), xdnd_selection);
+    assert_eq!(request.target(), connection.atoms.targets);
+    connection.set_property(
+        request.requestor(),
+        x::ATOM_ATOM,
+        request.property(),
+        &[uri_list],
+    );
+    connection.send_selection_notify(&request);
+    f.wait_and_dispatch();
+    for _ in 0..20 {
+        f.wait_and_dispatch();
+        if f.testwl.drag_started() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(f.testwl.drag_started());
+
+    // Host compositor reports our drag source hovering one of our own X11 windows.
+    f.testwl.drag_local_enter(target_surface, 5.0, 5.0);
+    f.wait_and_dispatch();
+
+    let mut proxy = None;
+    let mut got_enter = false;
+    let mut got_position = false;
+    for _ in 0..50 {
+        f.wait_and_dispatch();
+        while let Some(event) = connection.poll_for_event().unwrap() {
+            let xcb::Event::X(x::Event::ClientMessage(e)) = event else {
+                continue;
+            };
+            let x::ClientMessageData::Data32(data) = e.data() else {
+                continue;
+            };
+            if e.r#type() == xdnd_enter && e.window() == target {
+                let source_win = <x::Window as xcb::XidNew>::new(data[0]);
+                if source_win != source {
+                    proxy = Some(source_win);
+                }
+                got_enter = true;
+                assert_eq!(data[1] >> 24, 5);
+                assert_eq!(data[2], uri_list.resource_id());
+            } else if e.r#type() == xdnd_position && e.window() == target {
+                got_position = true;
+                assert_eq!(data[2], (5 << 16) | 5);
+                assert_eq!(data[4], copy.resource_id());
+            }
+        }
+        if got_enter && got_position {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(got_enter, "X11 target did not receive XdndEnter");
+    assert!(got_position, "X11 target did not receive XdndPosition");
+    let proxy = proxy.expect("proxy window id missing from Enter");
+
+    fn send_msg(connection: &Connection, to: x::Window, r#type: x::Atom, data: [u32; 5]) {
+        connection
+            .send_and_check_request(&x::SendEvent {
+                propagate: false,
+                destination: x::SendEventDest::Window(to),
+                event_mask: x::EventMask::empty(),
+                event: &x::ClientMessageEvent::new(to, r#type, x::ClientMessageData::Data32(data)),
+            })
+            .unwrap();
+    }
+    // Target accepts; satellite records the forwarded status.
+    send_msg(
+        &connection,
+        proxy,
+        xdnd_status,
+        [target.resource_id(), 1, 0, 0, copy.resource_id()],
+    );
+    f.wait_and_dispatch();
+
+    // Host drop over the X11 target is forwarded as XdndDrop; target's Finished is relayed
+    // to the original X11 source.
+    f.testwl.drag_local_drop();
+    let mut got_drop = false;
+    for _ in 0..50 {
+        f.wait_and_dispatch();
+        while let Some(event) = connection.poll_for_event().unwrap() {
+            let xcb::Event::X(x::Event::ClientMessage(e)) = event else {
+                continue;
+            };
+            if e.r#type() == xdnd_drop && e.window() == target {
+                got_drop = true;
+            }
+        }
+        if got_drop {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(got_drop, "forwarded XdndDrop missing");
+    send_msg(
+        &connection,
+        proxy,
+        xdnd_finished,
+        [target.resource_id(), 1, copy.resource_id(), 0, 0],
+    );
+    let mut got_finished = false;
+    for _ in 0..50 {
+        f.wait_and_dispatch();
+        while let Some(event) = connection.poll_for_event().unwrap() {
+            let xcb::Event::X(x::Event::ClientMessage(e)) = event else {
+                continue;
+            };
+            if e.r#type() == xdnd_finished && e.window() == source {
+                let x::ClientMessageData::Data32(data) = e.data() else {
+                    panic!("finished not 32-bit");
+                };
+                assert_eq!(data[0], proxy.resource_id());
+                assert_eq!(data[1] & 1, 1);
+                got_finished = true;
+            }
+        }
+        if got_finished {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        got_finished,
+        "original X11 source never received XdndFinished"
+    );
+}
+
+#[test]
+fn drag_from_x11_touch_serial_and_cancel() {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+    let window = connection.new_window(connection.root, 0, 0, 20, 20, false);
+    let surface = f.map_as_toplevel(&mut connection, window);
+
+    let intern = |name: &[u8]| {
+        connection
+            .get_reply(&x::InternAtom {
+                only_if_exists: false,
+                name,
+            })
+            .atom()
+    };
+    let xdnd_selection = intern(b"XdndSelection");
+    let xdnd_finished = intern(b"XdndFinished");
+    let uri_list = intern(b"text/uri-list");
+
+    f.testwl.touch_down(88, surface, 0, 5.0, 5.0);
+    f.wait_and_dispatch();
+
+    connection.set_selection_owner(window, xdnd_selection);
+    f.wait_and_dispatch();
+    let request = connection.await_selection_request();
+    assert_eq!(request.target(), connection.atoms.targets);
+    connection.set_property(
+        request.requestor(),
+        x::ATOM_ATOM,
+        request.property(),
+        &[uri_list],
+    );
+    connection.send_selection_notify(&request);
+    for _ in 0..20 {
+        f.wait_and_dispatch();
+        if f.testwl.drag_started() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(f.testwl.drag_started(), "touch drag did not start");
+    assert_eq!(f.testwl.drag_serial(), Some(88));
+
+    let mut got_finished = false;
+    f.testwl.drag_source_cancelled();
+    for _ in 0..50 {
+        f.wait_and_dispatch();
+        while let Some(event) = connection.poll_for_event().unwrap() {
+            let xcb::Event::X(x::Event::ClientMessage(e)) = event else {
+                continue;
+            };
+            if e.r#type() == xdnd_finished && e.window() == window {
+                let x::ClientMessageData::Data32(data) = e.data() else {
+                    panic!("finished not 32-bit");
+                };
+                assert_eq!(data[1] & 1, 0);
+                got_finished = true;
+            }
+        }
+        if got_finished {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        got_finished,
+        "cancelled Wayland drag did not finish X11 source"
+    );
+}
+
+#[test]
+fn drag_from_x11_to_wayland_incr() {
+    const BYTES: usize = 4096;
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+    let window = connection.new_window(connection.root, 0, 0, 20, 20, false);
+    let surface = f.map_as_toplevel(&mut connection, window);
+
+    let intern = |name: &[u8]| {
+        connection
+            .get_reply(&x::InternAtom {
+                only_if_exists: false,
+                name,
+            })
+            .atom()
+    };
+    let xdnd_selection = intern(b"XdndSelection");
+    let xdnd_finished = intern(b"XdndFinished");
+    let image = intern(b"image/png");
+    let incr = intern(b"INCR");
+
+    f.testwl.move_pointer_to(surface, 5.0, 5.0);
+    f.wait_and_dispatch();
+    f.testwl.pointer_button(99, 0, 0x110, true);
+    f.wait_and_dispatch();
+
+    connection.set_selection_owner(window, xdnd_selection);
+    f.wait_and_dispatch();
+    let request = connection.await_selection_request();
+    assert_eq!(request.target(), connection.atoms.targets);
+    connection.set_property(
+        request.requestor(),
+        x::ATOM_ATOM,
+        request.property(),
+        &[image],
+    );
+    connection.send_selection_notify(&request);
+    for _ in 0..20 {
+        f.wait_and_dispatch();
+        if f.testwl.drag_started() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(f.testwl.drag_started());
+    assert_eq!(f.testwl.drag_serial(), Some(99));
+    assert_eq!(f.testwl.drag_source_mimes(), vec!["image/png".to_string()]);
+
+    f.testwl.drag_source_target(Some("image/png".into()));
+    let mut file = f.testwl.drag_source_send_request("image/png");
+
+    let request = loop {
+        f.wait_and_dispatch();
+        match connection.await_event() {
+            xcb::Event::X(x::Event::SelectionRequest(r)) => break r,
+            xcb::Event::X(x::Event::ClientMessage(_)) => continue,
+            other => panic!("Expected SelectionRequest, got {other:?}"),
+        }
+    };
+    assert_eq!(request.selection(), xdnd_selection);
+    assert_eq!(request.target(), image);
+    let requestor = request.requestor();
+    let property = request.property();
+    connection.get_property_change_events(requestor);
+
+    let data: Vec<u8> = std::iter::successors(Some(0u8), |n| Some(n.wrapping_add(13)))
+        .take(BYTES)
+        .collect();
+
+    // Start an X11 INCR transfer: announce total size, then feed chunks on each Delete.
+    connection.set_property(requestor, incr, property, &[BYTES as u32]);
+    connection.send_selection_notify(&request);
+
+    let wait_delete = |f: &mut Fixture, connection: &mut Connection| {
+        for _ in 0..500 {
+            f.wait_and_dispatch();
+            while let Some(event) = connection.poll_for_event().unwrap() {
+                if let xcb::Event::X(x::Event::PropertyNotify(e)) = event
+                    && e.window() == requestor
+                    && e.atom() == property
+                    && e.state() == x::Property::Delete
+                {
+                    return;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        panic!("timed out waiting for INCR property delete");
+    };
+    wait_delete(&mut f, &mut connection);
+    let mut offset = 0;
+    loop {
+        let end = (offset + 500).min(BYTES);
+        let chunk = &data[offset..end];
+        connection
+            .send_and_check_request(&x::ChangeProperty {
+                mode: x::PropMode::Replace,
+                window: requestor,
+                property,
+                r#type: image,
+                data: chunk,
+            })
+            .unwrap();
+        offset = end;
+        wait_delete(&mut f, &mut connection);
+        if offset >= BYTES {
+            // Zero-length property marks the end of an INCR transfer.
+            connection
+                .send_and_check_request(&x::ChangeProperty {
+                    mode: x::PropMode::Replace,
+                    window: requestor,
+                    property,
+                    r#type: image,
+                    data: &[] as &[u8],
+                })
+                .unwrap();
+            wait_delete(&mut f, &mut connection);
+            break;
+        }
+    }
+
+    use std::io::Read;
+    let mut got = Vec::new();
+    file.read_to_end(&mut got).unwrap();
+    assert_eq!(got, data);
+
+    let mut finished = false;
+    f.testwl.drag_source_drop_performed();
+    f.testwl.drag_source_finished();
+    for _ in 0..50 {
+        f.wait_and_dispatch();
+        while let Some(event) = connection.poll_for_event().unwrap() {
+            if let xcb::Event::X(x::Event::ClientMessage(e)) = event
+                && e.r#type() == xdnd_finished
+                && e.window() == window
+            {
+                finished = true;
+            }
+        }
+        if finished {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(finished, "XDND source did not receive XdndFinished");
+}
+
+#[test]
 fn incr_copy_from_wayland() {
     const BYTES: usize = 3000;
     let mut f = Fixture::new();

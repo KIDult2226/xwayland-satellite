@@ -77,6 +77,15 @@ Additionally, satellite can *optionally* take advantage of the following protoco
 - Tablet input
 - Fractional scale
 
+## Drag and drop
+Satellite bridges XDND drag and drop between X11 windows and Wayland clients in both directions,
+including XdndProxy and INCR transfers for large payloads (e.g. images). Drags are always copy-only:
+satellite reports `XdndActionCopy` so a Wayland source never deletes a file on a "move".
+X11-originated drags are started on the host compositor as a `wl_data_source` with a null drag icon,
+so there is no drag cursor/image while dragging out of an X11 window. If the pointer stays over an
+X11 target, satellite forwards the XDND protocol to that target; drops on Wayland targets are served
+from the X11 `XdndSelection` (including INCR).
+
 ## Troubleshooting
 
 Need help troubleshooting, or have some other general question? [Ask on GitHub Discussions.](https://github.com/Supreeeme/xwayland-satellite/discussions)
