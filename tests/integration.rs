@@ -3334,6 +3334,228 @@ fn drag_from_x11_timeout_while_pressed_does_not_release() {
 }
 
 #[test]
+fn drag_from_x11_utf8_targets_aliases_text_plain_and_filters_delete() {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+    let source = connection.new_window(connection.root, 0, 0, 20, 20, false);
+    let source_surface = f.map_as_toplevel(&mut connection, source);
+    let xdnd_enter = xdnd_atom(&connection, b"XdndEnter");
+    let utf8 = xdnd_atom(&connection, b"UTF8_STRING");
+    let delete = xdnd_atom(&connection, b"DELETE");
+
+    let proxy = begin_x11_source_drag(
+        &mut f,
+        &mut connection,
+        source,
+        source_surface,
+        203,
+        &[utf8, delete],
+    );
+    assert_eq!(
+        f.testwl.drag_source_mimes(),
+        vec![
+            "text/plain;charset=utf-8".to_string(),
+            "text/plain".to_string()
+        ]
+    );
+    send_xdnd_client_message(
+        &connection,
+        proxy,
+        xdnd_enter,
+        [source.resource_id(), 5 << 24, utf8.resource_id(), delete.resource_id(), 0],
+    );
+    f.wait_and_dispatch();
+    assert_eq!(
+        f.testwl.drag_source_mimes(),
+        vec![
+            "text/plain;charset=utf-8".to_string(),
+            "text/plain".to_string()
+        ]
+    );
+
+    // The aliased text/plain request converts the same UTF8_STRING X atom.
+    f.testwl.drag_source_target(Some("text/plain".into()));
+    f.wait_and_dispatch();
+    let payload = b"utf8 payload".to_vec();
+    let mut file = f.testwl.drag_source_send_request("text/plain");
+    let request = loop {
+        f.wait_and_dispatch();
+        match connection.await_event() {
+            xcb::Event::X(x::Event::SelectionRequest(r)) => break r,
+            xcb::Event::X(x::Event::ClientMessage(_))
+            | xcb::Event::X(x::Event::MotionNotify(_))
+            | xcb::Event::X(x::Event::ButtonRelease(_)) => continue,
+            other => panic!("Expected SelectionRequest, got {other:?}"),
+        }
+    };
+    assert_eq!(request.selection(), xdnd_atom(&connection, b"XdndSelection"));
+    assert_eq!(request.target(), utf8);
+    connection.set_property(request.requestor(), utf8, request.property(), &payload);
+    connection.send_selection_notify(&request);
+    let mut got = Vec::new();
+    use std::io::Read;
+    for _ in 0..100 {
+        f.wait_and_dispatch();
+        if got.len() < payload.len() {
+            let mut chunk = [0u8; 64];
+            match file.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => got.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => panic!("read failed: {e}"),
+            }
+        } else {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(got, payload);
+}
+
+#[test]
+fn drag_from_x11_enter_utf8_delete_matches_targets_mapping() {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+    let source = connection.new_window(connection.root, 0, 0, 20, 20, false);
+    let source_surface = f.map_as_toplevel(&mut connection, source);
+    let xdnd_selection = xdnd_atom(&connection, b"XdndSelection");
+    let xdnd_enter = xdnd_atom(&connection, b"XdndEnter");
+    let utf8 = xdnd_atom(&connection, b"UTF8_STRING");
+    let delete = xdnd_atom(&connection, b"DELETE");
+
+    f.testwl.move_pointer_to(source_surface, 5.0, 5.0);
+    f.wait_and_dispatch();
+    f.testwl.pointer_button(204, 0, 0x110, true);
+    f.wait_and_dispatch();
+    connection.set_selection_owner(source, xdnd_selection);
+    f.wait_and_dispatch();
+    // Do not answer TARGETS; drive the source from XdndEnter instead.
+    let proxy = find_xdnd_proxy(&connection);
+    send_xdnd_client_message(
+        &connection,
+        proxy,
+        xdnd_enter,
+        [source.resource_id(), 5 << 24, utf8.resource_id(), delete.resource_id(), 0],
+    );
+    for _ in 0..20 {
+        f.wait_and_dispatch();
+        if f.testwl.drag_started() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(f.testwl.drag_started(), "Enter did not start Wayland drag");
+    assert_eq!(
+        f.testwl.drag_source_mimes(),
+        vec![
+            "text/plain;charset=utf-8".to_string(),
+            "text/plain".to_string()
+        ]
+    );
+}
+
+#[test]
+fn drag_from_x11_existing_plain_mapping_and_order_are_preserved() {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+    let source = connection.new_window(connection.root, 0, 0, 20, 20, false);
+    let source_surface = f.map_as_toplevel(&mut connection, source);
+    let text = xdnd_atom(&connection, b"TEXT");
+    let utf8 = xdnd_atom(&connection, b"UTF8_STRING");
+    let iso = xdnd_atom(&connection, b"text/plain;charset=iso-8859-1");
+
+    let _proxy = begin_x11_source_drag(
+        &mut f,
+        &mut connection,
+        source,
+        source_surface,
+        205,
+        &[text, utf8, iso],
+    );
+    assert_eq!(
+        f.testwl.drag_source_mimes(),
+        vec![
+            "text/plain".to_string(),
+            "text/plain;charset=utf-8".to_string(),
+            "text/plain;charset=iso-8859-1".to_string()
+        ]
+    );
+    f.testwl.drag_source_target(Some("text/plain".into()));
+    f.wait_and_dispatch();
+    let _file = f.testwl.drag_source_send_request("text/plain");
+    let request = loop {
+        f.wait_and_dispatch();
+        match connection.await_event() {
+            xcb::Event::X(x::Event::SelectionRequest(r)) => break r,
+            xcb::Event::X(x::Event::ClientMessage(_))
+            | xcb::Event::X(x::Event::MotionNotify(_))
+            | xcb::Event::X(x::Event::ButtonRelease(_)) => continue,
+            other => panic!("Expected SelectionRequest, got {other:?}"),
+        }
+    };
+    // The real TEXT/plain mapping wins; no alias to UTF8_STRING is added.
+    assert_eq!(request.target(), text);
+}
+
+#[test]
+fn drag_from_x11_to_x11_enter_uses_unique_filtered_source_atoms() {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+    let source = connection.new_window(connection.root, 0, 0, 20, 20, false);
+    let source_surface = f.map_as_toplevel(&mut connection, source);
+    let target = connection.new_window(connection.root, 0, 0, 20, 20, false);
+    let target_surface = f.map_as_toplevel(&mut connection, target);
+    let xdnd_aware = xdnd_atom(&connection, b"XdndAware");
+    let xdnd_enter = xdnd_atom(&connection, b"XdndEnter");
+    let utf8 = xdnd_atom(&connection, b"UTF8_STRING");
+    let delete = xdnd_atom(&connection, b"DELETE");
+    connection.set_property(target, x::ATOM_ATOM, xdnd_aware, &[5u32]);
+
+    let proxy = begin_x11_source_drag(
+        &mut f,
+        &mut connection,
+        source,
+        source_surface,
+        206,
+        &[utf8, delete],
+    );
+    send_xdnd_client_message(
+        &connection,
+        proxy,
+        xdnd_enter,
+        [source.resource_id(), 5 << 24, utf8.resource_id(), delete.resource_id(), 0],
+    );
+    f.wait_and_dispatch();
+    f.testwl.drag_local_enter(target_surface, 5.0, 5.0);
+    let mut got_enter = None;
+    for _ in 0..50 {
+        f.wait_and_dispatch();
+        while let Some(event) = connection.poll_for_event().unwrap() {
+            let xcb::Event::X(x::Event::ClientMessage(e)) = event else {
+                continue;
+            };
+            if e.window() == target && e.r#type() == xdnd_enter {
+                let x::ClientMessageData::Data32(data) = e.data() else {
+                    continue;
+                };
+                got_enter = Some(data);
+            }
+        }
+        if got_enter.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let data = got_enter.expect("target did not receive XdndEnter");
+    assert_eq!(data[2], utf8.resource_id());
+    assert_eq!(data[3], 0, "alias atom must not be duplicated in XdndEnter");
+    assert_eq!(data[4], 0);
+    assert_ne!(data[2], delete.resource_id());
+    assert_ne!(data[3], delete.resource_id());
+    assert_ne!(data[4], delete.resource_id());
+}
+
+#[test]
 fn drag_from_x11_to_wayland_incr() {
     const BYTES: usize = 4096;
     let mut f = Fixture::new();

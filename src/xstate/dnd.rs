@@ -230,6 +230,30 @@ pub(super) fn mime_from_atom_name(name: &str) -> &str {
     }
 }
 
+/// Add the conventional `text/plain` alias for a genuinely UTF-8 text
+/// X11 target when the source does not already provide a `text/plain` atom.
+/// The alias points at the same X atom so the data stays UTF-8.
+fn plain_text_alias_atom(mimes: &[(String, x::Atom)]) -> Option<x::Atom> {
+    if mimes.iter().any(|(mime, _)| mime == "text/plain") {
+        return None;
+    }
+    mimes
+        .iter()
+        .find(|(mime, _)| mime == "text/plain;charset=utf-8")
+        .map(|(_, atom)| *atom)
+}
+
+/// X11 target atoms for an XDND source, without duplicate atoms.
+fn unique_source_atoms(mimes: &[(String, x::Atom)]) -> Vec<x::Atom> {
+    let mut atoms = Vec::new();
+    for (_, atom) in mimes {
+        if !atoms.contains(atom) {
+            atoms.push(*atom);
+        }
+    }
+    atoms
+}
+
 fn send_xdnd(
     connection: &xcb::Connection,
     source: x::Window,
@@ -285,7 +309,7 @@ impl XState {
             return Some("text/plain".to_string());
         }
         let name = get_atom_name(&self.connection, atom);
-        if name.starts_with("ATOM_") {
+        if name.starts_with("ATOM_") || name == "DELETE" {
             return None;
         }
         Some(mime_from_atom_name(&name).to_string())
@@ -1038,6 +1062,12 @@ impl XState {
             targets.push((mime.clone(), atom, property));
             mimes.push((mime, atom));
         }
+        if let Some(atom) = plain_text_alias_atom(&mimes) {
+            let mime = "text/plain".to_string();
+            let property = self.intern(&format!("{mime}_XdndSelection"));
+            targets.push((mime.clone(), atom, property));
+            mimes.push((mime, atom));
+        }
         if targets.is_empty() {
             warn!("X11 XDND source offered no usable targets");
             return;
@@ -1361,7 +1391,7 @@ impl XState {
                 .dnd
                 .x11_source
                 .as_ref()
-                .map(|s| s.mimes.iter().map(|(_, a)| *a).collect())
+                .map(|s| unique_source_atoms(&s.mimes))
                 .unwrap_or_default();
             if types.len() > 3 {
                 let _ = self.connection.send_and_check_request(&x::ChangeProperty {
@@ -1975,6 +2005,45 @@ mod tests {
         assert_eq!(accept_source_version(2), Some(2));
         assert_eq!(accept_source_version(5), Some(5));
         assert_eq!(accept_source_version(6), None);
+    }
+
+    #[test]
+    fn plain_text_alias_is_same_utf8_atom_and_preserves_true_plain() {
+        let utf8 = x::Atom::new(0x20);
+        let plain = x::Atom::new(0x21);
+        let iso = x::Atom::new(0x22);
+        let utf8_and_delete = vec![
+            ("text/plain;charset=utf-8".to_string(), utf8),
+            ("DELETE".to_string(), x::Atom::new(0x23)),
+        ];
+        assert_eq!(plain_text_alias_atom(&utf8_and_delete), Some(utf8));
+
+        let with_true_plain_later = vec![
+            ("text/plain;charset=utf-8".to_string(), utf8),
+            ("text/plain".to_string(), plain),
+        ];
+        assert_eq!(plain_text_alias_atom(&with_true_plain_later), None);
+
+        let with_true_plain_earlier = vec![
+            ("text/plain".to_string(), plain),
+            ("text/plain;charset=utf-8".to_string(), utf8),
+        ];
+        assert_eq!(plain_text_alias_atom(&with_true_plain_earlier), None);
+
+        let other_encoding = vec![("text/plain;charset=iso-8859-1".to_string(), iso)];
+        assert_eq!(plain_text_alias_atom(&other_encoding), None);
+    }
+
+    #[test]
+    fn unique_source_atoms_preserve_order_without_duplicates() {
+        let a = x::Atom::new(0x30);
+        let b = x::Atom::new(0x31);
+        let mimes = vec![
+            ("text/plain;charset=utf-8".to_string(), b),
+            ("text/uri-list".to_string(), a),
+            ("text/plain".to_string(), b),
+        ];
+        assert_eq!(unique_source_atoms(&mimes), vec![b, a]);
     }
 
     #[test]
