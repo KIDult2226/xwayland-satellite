@@ -8,6 +8,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::io::{Error, ErrorKind, Result, Write};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 use xcb::x;
 
 #[derive(Debug)]
@@ -223,19 +224,110 @@ impl Selection {
     }
 }
 
-pub struct WaylandIncrInfo {
+/// State for an outgoing X11 INCR transfer (Wayland source -> X11 requestor).
+pub(super) struct WaylandIncrInfo {
     data: Vec<u8>,
     start: usize,
     property: x::Atom,
     target_window: x::Window,
     target_type: x::Atom,
     max_req_bytes: usize,
+    deadline: Instant,
+}
+
+impl WaylandIncrInfo {
+    /// Start an INCR transfer by announcing the total length in the INCR property.
+    pub(super) fn start(
+        connection: &xcb::Connection,
+        requestor: x::Window,
+        property: x::Atom,
+        target_type: x::Atom,
+        incr_atom: x::Atom,
+        data: Vec<u8>,
+        max_req_bytes: usize,
+    ) -> std::result::Result<Self, xcb::ProtocolError> {
+        connection.send_and_check_request(&x::ChangeWindowAttributes {
+            window: requestor,
+            value_list: &[x::Cw::EventMask(x::EventMask::PROPERTY_CHANGE)],
+        })?;
+        connection.send_and_check_request(&x::ChangeProperty {
+            mode: x::PropMode::Replace,
+            window: requestor,
+            property,
+            r#type: incr_atom,
+            data: &[data.len() as u32],
+        })?;
+        Ok(Self {
+            data,
+            start: 0,
+            property,
+            target_window: requestor,
+            target_type,
+            max_req_bytes,
+            deadline: Instant::now() + Duration::from_secs(10),
+        })
+    }
+
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        Some(self.deadline)
+    }
+
+    pub(super) fn timed_out(&self) -> bool {
+        Instant::now() >= self.deadline
+    }
+
+    /// Handle a PropertyNotify(Delete) from the requestor, sending the next chunk.
+    /// Returns whether this event belonged to the transfer (even if it completed).
+    pub(super) fn check_for_incr(
+        &mut self,
+        event: &x::PropertyNotifyEvent,
+        connection: &xcb::Connection,
+    ) -> bool {
+        if self.property != event.atom() || self.target_window != event.window() {
+            return false;
+        }
+        self.deadline = Instant::now() + Duration::from_secs(10);
+
+        let incr_end = std::cmp::min(self.max_req_bytes + self.start, self.data.len());
+
+        if let Err(e) = connection.send_and_check_request(&x::ChangeProperty {
+            mode: x::PropMode::Append,
+            window: self.target_window,
+            property: self.property,
+            r#type: self.target_type,
+            data: &self.data[self.start..incr_end],
+        }) {
+            warn!("failed to write selection data: {e:?}");
+            // Mark as finished; caller drops the state when handled returns true on done.
+            self.start = self.data.len();
+            return true;
+        }
+
+        if self.start == incr_end {
+            debug!(
+                "completed incr for mime {}",
+                get_atom_name(connection, self.target_type)
+            );
+        } else {
+            debug!(
+                "received some incr data for {}",
+                get_atom_name(connection, self.target_type)
+            );
+            self.start = incr_end;
+            return true;
+        }
+        true
+    }
+
+    pub(super) fn is_done(&self) -> bool {
+        self.start >= self.data.len() && self.start != 0
+    }
 }
 
 pub struct WaylandSelection<T: SelectionType> {
     mimes: Vec<SelectionTargetId>,
     inner: ForeignSelection<T>,
-    incr_data: Option<WaylandIncrInfo>,
+    pub(crate) incr_data: Option<WaylandIncrInfo>,
 }
 
 impl<T: SelectionType> WaylandSelection<T> {
@@ -247,41 +339,11 @@ impl<T: SelectionType> WaylandSelection<T> {
         let Some(incr_data) = self.incr_data.as_mut() else {
             return false;
         };
-        if incr_data.property != event.atom() {
-            return false;
-        }
-
-        let incr_end = std::cmp::min(
-            incr_data.max_req_bytes + incr_data.start,
-            incr_data.data.len(),
-        );
-
-        if let Err(e) = connection.send_and_check_request(&x::ChangeProperty {
-            mode: x::PropMode::Append,
-            window: incr_data.target_window,
-            property: incr_data.property,
-            r#type: incr_data.target_type,
-            data: &incr_data.data[incr_data.start..incr_end],
-        }) {
-            warn!("failed to write selection data: {e:?}");
+        let handled = incr_data.check_for_incr(event, connection);
+        if handled && incr_data.is_done() {
             self.incr_data = None;
-            return true;
         }
-
-        if incr_data.start == incr_end {
-            debug!(
-                "completed incr for mime {}",
-                get_atom_name(connection, incr_data.target_type)
-            );
-            self.incr_data = None;
-        } else {
-            debug!(
-                "received some incr data for {}",
-                get_atom_name(connection, incr_data.target_type)
-            );
-            incr_data.start = incr_end;
-        }
-        true
+        handled
     }
 }
 
@@ -602,6 +664,7 @@ impl<T: SelectionType> SelectionDataImpl for SelectionData<T> {
                     property: request.property(),
                     target_type: target.target,
                     max_req_bytes,
+                    deadline: Instant::now() + Duration::from_secs(10),
                 });
                 true
             } else {

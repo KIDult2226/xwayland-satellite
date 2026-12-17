@@ -1398,6 +1398,414 @@ fn copy_from_wayland() {
 }
 
 #[test]
+fn drag_from_wayland() {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+    let window = connection.new_window(connection.root, 0, 0, 20, 20, false);
+    let surface = f.map_as_toplevel(&mut connection, window);
+
+    let intern = |name: &[u8]| {
+        connection
+            .get_reply(&x::InternAtom {
+                only_if_exists: false,
+                name,
+            })
+            .atom()
+    };
+    let aware = intern(b"XdndAware");
+    let enter = intern(b"XdndEnter");
+    let position = intern(b"XdndPosition");
+    let status = intern(b"XdndStatus");
+    let drop = intern(b"XdndDrop");
+    let finished = intern(b"XdndFinished");
+    let selection = intern(b"XdndSelection");
+    let copy = intern(b"XdndActionCopy");
+    let uri_list = intern(b"text/uri-list");
+    let dest = intern(b"dest1");
+    connection.set_property(window, x::ATOM_ATOM, aware, &[5u32]);
+
+    let data = b"file:///tmp/a.txt\r\n".to_vec();
+    f.testwl.start_drag(
+        surface,
+        5.0,
+        5.0,
+        vec![testwl::PasteData {
+            mime_type: "text/uri-list".into(),
+            data: data.clone(),
+        }],
+    );
+    f.wait_and_dispatch();
+
+    let mut message = || match connection.await_event() {
+        xcb::Event::X(x::Event::ClientMessage(e)) => {
+            let x::ClientMessageData::Data32(data) = e.data() else {
+                panic!("XDND message is not 32 bit");
+            };
+            (e.r#type(), data)
+        }
+        other => panic!("Expected XDND client message, got {other:?}"),
+    };
+    let (ty, data32) = message();
+    assert_eq!(ty, enter);
+    assert_eq!(data32[1] >> 24, 5);
+    assert_eq!(data32[2], uri_list.resource_id());
+    let source = data32[0];
+    let (ty, data32) = message();
+    assert_eq!(ty, position);
+    assert_eq!(data32[2], (5 << 16) | 5);
+    assert_eq!(data32[4], copy.resource_id());
+
+    let source_window = <x::Window as xcb::XidNew>::new(source);
+    fn reply(connection: &Connection, to: x::Window, r#type: x::Atom, data: [u32; 5]) {
+        connection
+            .send_and_check_request(&x::SendEvent {
+                propagate: false,
+                destination: x::SendEventDest::Window(to),
+                event_mask: x::EventMask::empty(),
+                event: &x::ClientMessageEvent::new(to, r#type, x::ClientMessageData::Data32(data)),
+            })
+            .unwrap();
+    }
+    reply(
+        &connection,
+        source_window,
+        status,
+        [window.resource_id(), 1, 0, 0, copy.resource_id()],
+    );
+    f.wait_and_dispatch();
+    assert_eq!(f.testwl.drag_accepted(), Some("text/uri-list"));
+
+    f.testwl.drop_drag();
+    f.wait_and_dispatch();
+    let (ty, _) = match connection.await_event() {
+        xcb::Event::X(x::Event::ClientMessage(e)) => (e.r#type(), ()),
+        other => panic!("Expected XdndDrop, got {other:?}"),
+    };
+    assert_eq!(ty, drop);
+
+    connection
+        .send_and_check_request(&x::ConvertSelection {
+            requestor: window,
+            selection,
+            target: uri_list,
+            property: dest,
+            time: x::CURRENT_TIME,
+        })
+        .unwrap();
+    f.wait_and_dispatch();
+    let notify = connection.await_selection_notify();
+    assert_eq!(notify.property(), dest);
+    let val: Vec<u8> = connection
+        .get_reply(&x::GetProperty {
+            delete: true,
+            window,
+            property: dest,
+            r#type: x::ATOM_ANY,
+            long_offset: 0,
+            long_length: 100,
+        })
+        .value()
+        .to_vec();
+    assert_eq!(val, data);
+
+    reply(
+        &connection,
+        source_window,
+        finished,
+        [window.resource_id(), 1, copy.resource_id(), 0, 0],
+    );
+    f.wait_and_dispatch();
+    assert!(f.testwl.drag_finished());
+}
+
+#[test]
+fn drag_from_wayland_mime_atoms() {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+    let window = connection.new_window(connection.root, 0, 0, 20, 20, false);
+    let surface = f.map_as_toplevel(&mut connection, window);
+
+    let intern = |name: &[u8]| {
+        connection
+            .get_reply(&x::InternAtom {
+                only_if_exists: false,
+                name,
+            })
+            .atom()
+    };
+    let aware = intern(b"XdndAware");
+    let enter = intern(b"XdndEnter");
+    let position = intern(b"XdndPosition");
+    let status = intern(b"XdndStatus");
+    let selection = intern(b"XdndSelection");
+    let copy = intern(b"XdndActionCopy");
+    let utf8 = intern(b"UTF8_STRING");
+    let literal_utf8 = intern(b"text/plain;charset=utf-8");
+    let image = intern(b"image/png");
+    let dest = intern(b"dest1");
+    connection.set_property(window, x::ATOM_ATOM, aware, &[5u32]);
+
+    let text_data = b"hello from wayland".to_vec();
+    f.testwl.start_drag(
+        surface,
+        5.0,
+        5.0,
+        vec![
+            testwl::PasteData {
+                mime_type: "text/plain;charset=utf-8".into(),
+                data: text_data.clone(),
+            },
+            testwl::PasteData {
+                mime_type: "image/png".into(),
+                data: vec![1, 2, 3],
+            },
+        ],
+    );
+    f.wait_and_dispatch();
+
+    let mut message = || match connection.await_event() {
+        xcb::Event::X(x::Event::ClientMessage(e)) => {
+            let x::ClientMessageData::Data32(data) = e.data() else {
+                panic!("XDND message is not 32 bit");
+            };
+            (e.r#type(), data)
+        }
+        other => panic!("Expected XDND client message, got {other:?}"),
+    };
+    let (ty, data32) = message();
+    assert_eq!(ty, enter);
+    let source = data32[0];
+    let source_window = <x::Window as xcb::XidNew>::new(source);
+    // First three advertised types include UTF8_STRING, the literal MIME atom, and image/png.
+    let first_types = [data32[2], data32[3], data32[4]];
+    assert!(first_types.contains(&utf8.resource_id()));
+    assert!(first_types.contains(&literal_utf8.resource_id()));
+    assert!(first_types.contains(&image.resource_id()));
+    let (ty, data32) = message();
+    assert_eq!(ty, position);
+    assert_eq!(data32[2], (5 << 16) | 5);
+    assert_eq!(data32[4], copy.resource_id());
+
+    // Target lists the rest through TARGETS.
+    connection
+        .send_and_check_request(&x::ConvertSelection {
+            requestor: window,
+            selection,
+            target: connection.atoms.targets,
+            property: dest,
+            time: x::CURRENT_TIME,
+        })
+        .unwrap();
+    f.wait_and_dispatch();
+    let notify = connection.await_selection_notify();
+    assert_eq!(notify.property(), dest);
+    let reply = connection.get_reply(&x::GetProperty {
+        delete: true,
+        window,
+        property: dest,
+        r#type: x::ATOM_ATOM,
+        long_offset: 0,
+        long_length: 100,
+    });
+    let advertised: Vec<x::Atom> = reply.value::<x::Atom>().to_vec();
+    assert!(advertised.contains(&utf8));
+    assert!(advertised.contains(&literal_utf8));
+    assert!(advertised.contains(&image));
+
+    fn send_reply(connection: &Connection, to: x::Window, r#type: x::Atom, data: [u32; 5]) {
+        connection
+            .send_and_check_request(&x::SendEvent {
+                propagate: false,
+                destination: x::SendEventDest::Window(to),
+                event_mask: x::EventMask::empty(),
+                event: &x::ClientMessageEvent::new(to, r#type, x::ClientMessageData::Data32(data)),
+            })
+            .unwrap();
+    }
+    send_reply(
+        &connection,
+        source_window,
+        status,
+        [window.resource_id(), 1, 0, 0, copy.resource_id()],
+    );
+    f.wait_and_dispatch();
+
+    // Request through the UTF8_STRING alias; data comes from text/plain;charset=utf-8.
+    connection
+        .send_and_check_request(&x::ConvertSelection {
+            requestor: window,
+            selection,
+            target: utf8,
+            property: dest,
+            time: x::CURRENT_TIME,
+        })
+        .unwrap();
+    f.wait_and_dispatch();
+    let notify = connection.await_selection_notify();
+    assert_eq!(notify.target(), utf8);
+    assert_eq!(notify.property(), dest);
+    let value: Vec<u8> = connection
+        .get_reply(&x::GetProperty {
+            delete: true,
+            window,
+            property: dest,
+            r#type: x::ATOM_ANY,
+            long_offset: 0,
+            long_length: 100,
+        })
+        .value()
+        .to_vec();
+    assert_eq!(value, text_data);
+}
+
+#[test]
+fn drag_from_wayland_incr() {
+    const BYTES: usize = 4096;
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+    let window = connection.new_window(connection.root, 0, 0, 20, 20, false);
+    let surface = f.map_as_toplevel(&mut connection, window);
+
+    let intern = |name: &[u8]| {
+        connection
+            .get_reply(&x::InternAtom {
+                only_if_exists: false,
+                name,
+            })
+            .atom()
+    };
+    let aware = intern(b"XdndAware");
+    let enter = intern(b"XdndEnter");
+    let position = intern(b"XdndPosition");
+    let status = intern(b"XdndStatus");
+    let drop = intern(b"XdndDrop");
+    let finished = intern(b"XdndFinished");
+    let selection = intern(b"XdndSelection");
+    let copy = intern(b"XdndActionCopy");
+    let image = intern(b"image/png");
+    let dest = intern(b"dest1");
+    connection.set_property(window, x::ATOM_ATOM, aware, &[5u32]);
+
+    let data: Vec<u8> = std::iter::successors(Some(0u8), |n| Some(n.wrapping_add(7)))
+        .take(BYTES)
+        .collect();
+    f.testwl.start_drag(
+        surface,
+        5.0,
+        5.0,
+        vec![testwl::PasteData {
+            mime_type: "image/png".into(),
+            data: data.clone(),
+        }],
+    );
+    f.wait_and_dispatch();
+
+    let mut message = || match connection.await_event() {
+        xcb::Event::X(x::Event::ClientMessage(e)) => {
+            let x::ClientMessageData::Data32(data) = e.data() else {
+                panic!("XDND message is not 32 bit");
+            };
+            (e.r#type(), data)
+        }
+        other => panic!("Expected XDND client message, got {other:?}"),
+    };
+    let (ty, data32) = message();
+    assert_eq!(ty, enter);
+    assert_eq!(data32[2], image.resource_id());
+    let source = data32[0];
+    let source_window = <x::Window as xcb::XidNew>::new(source);
+    let (ty, data32) = message();
+    assert_eq!(ty, position);
+    assert_eq!(data32[2], (5 << 16) | 5);
+    assert_eq!(data32[4], copy.resource_id());
+
+    fn send_reply(connection: &Connection, to: x::Window, r#type: x::Atom, data: [u32; 5]) {
+        connection
+            .send_and_check_request(&x::SendEvent {
+                propagate: false,
+                destination: x::SendEventDest::Window(to),
+                event_mask: x::EventMask::empty(),
+                event: &x::ClientMessageEvent::new(to, r#type, x::ClientMessageData::Data32(data)),
+            })
+            .unwrap();
+    }
+    send_reply(
+        &connection,
+        source_window,
+        status,
+        [window.resource_id(), 1, 0, 0, copy.resource_id()],
+    );
+    f.wait_and_dispatch();
+
+    f.testwl.drop_drag();
+    f.wait_and_dispatch();
+    let (ty, _) = match connection.await_event() {
+        xcb::Event::X(x::Event::ClientMessage(e)) => (e.r#type(), ()),
+        other => panic!("Expected XdndDrop, got {other:?}"),
+    };
+    assert_eq!(ty, drop);
+
+    connection
+        .send_and_check_request(&x::ConvertSelection {
+            requestor: window,
+            selection,
+            target: image,
+            property: dest,
+            time: x::CURRENT_TIME,
+        })
+        .unwrap();
+    f.wait_and_dispatch();
+    let notify = connection.await_selection_notify();
+    assert_eq!(notify.property(), dest);
+
+    connection.get_property_change_events(window);
+    let reply = connection.get_reply(&x::GetProperty {
+        delete: true,
+        window,
+        property: dest,
+        r#type: x::ATOM_ANY,
+        long_offset: 0,
+        long_length: 100,
+    });
+    assert_eq!(reply.r#type(), connection.atoms.incr);
+    assert_eq!(reply.value::<u32>(), &[BYTES as u32]);
+
+    let delete_property = connection.await_property_notify();
+    assert_eq!(delete_property.state(), x::Property::Delete);
+    assert_eq!(delete_property.atom(), dest);
+
+    for (idx, chunk) in data.chunks(500).chain([]).enumerate() {
+        let new_property = connection.await_property_notify();
+        assert_eq!(new_property.state(), x::Property::NewValue, "chunk {idx}");
+        assert_eq!(new_property.atom(), dest, "chunk {idx}");
+
+        let incr_reply = connection.get_reply(&x::GetProperty {
+            delete: true,
+            window,
+            property: dest,
+            r#type: x::ATOM_ANY,
+            long_offset: 0,
+            long_length: 200,
+        });
+        assert_eq!(incr_reply.r#type(), image, "chunk {idx}");
+        assert_eq!(incr_reply.value::<u8>(), chunk, "chunk {idx}");
+
+        let delete_property = connection.await_property_notify();
+        assert_eq!(delete_property.state(), x::Property::Delete, "chunk {idx}");
+        assert_eq!(delete_property.atom(), dest, "chunk {idx}");
+    }
+
+    send_reply(
+        &connection,
+        source_window,
+        finished,
+        [window.resource_id(), 1, copy.resource_id(), 0, 0],
+    );
+    f.wait_and_dispatch();
+    assert!(f.testwl.drag_finished());
+}
+
+#[test]
 fn incr_copy_from_wayland() {
     const BYTES: usize = 3000;
     let mut f = Fixture::new();

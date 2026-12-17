@@ -240,6 +240,8 @@ pub fn main(mut data: impl RunData) -> Option<()> {
             xstate.set_primary_selection(sel);
         }
 
+        xstate.handle_wl_dnd(&mut server_state);
+
         if let Some(scale) = server_state.new_global_scale() {
             xstate.update_global_scale(scale);
         }
@@ -249,7 +251,10 @@ pub fn main(mut data: impl RunData) -> Option<()> {
             continue;
         }
 
-        match poll(&mut fds, None) {
+        let timeout = xstate
+            .dnd_poll_timeout()
+            .map(|d| timespec_from_millis(d.as_millis() as u64));
+        match poll(&mut fds, timeout.as_ref()) {
             Ok(_) => {
                 if !fds[3].revents().is_empty() {
                     let status = xwayland_exit_code(&mut quit_rx);
