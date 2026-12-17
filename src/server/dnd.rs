@@ -19,6 +19,7 @@ use xcb::x;
 pub(crate) struct LastPress {
     pub serial: u32,
     pub surface: wayland_client::protocol::wl_surface::WlSurface,
+    pub entity: Entity,
     pub seat: Option<wayland_client::protocol::wl_seat::WlSeat>,
     pub touch: bool,
     pub touch_id: Option<i32>,
@@ -145,6 +146,12 @@ impl<S: X11Selection> InnerServerState<S> {
                     }
                 }
                 WlDndEvent::LocalEnter { surface, x, y } => {
+                    // The X11 drag source's own Xwayland surface also receives
+                    // local drag enter events; it is not a drop target.
+                    if surface.is_some() && surface == self.last_press.as_ref().map(|p| p.entity) {
+                        self.x11_dnd_surface = None;
+                        continue;
+                    }
                     self.x11_dnd_surface = surface;
                     if let Some((window, x, y)) = self
                         .x11_dnd_surface

@@ -502,7 +502,15 @@ impl DataDeviceHandler for MyWorld {
     ) {
         let data: &DataDeviceData = data_device.data().unwrap();
         if let Some(offer) = data.drag_offer() {
-            self.dnd.push(WlDndEvent::Drop(offer));
+            if self.x11_dnd_source.is_some() {
+                // Our own X11-originated drag entering an Xwayland surface: treat
+                // this as a drop over the local X11 target, not a W->X drag.
+                offer.destroy();
+                self.local_dnd = false;
+                self.dnd.push(WlDndEvent::LocalDrop);
+            } else {
+                self.dnd.push(WlDndEvent::Drop(offer));
+            }
         } else if self.local_dnd || self.x11_dnd_source.is_some() {
             self.local_dnd = false;
             self.dnd.push(WlDndEvent::LocalDrop);
@@ -518,7 +526,7 @@ impl DataDeviceHandler for MyWorld {
         y: f64,
     ) {
         let data: &DataDeviceData = data_device.data().unwrap();
-        if data.drag_offer().is_none() && self.local_dnd {
+        if (data.drag_offer().is_none() && self.local_dnd) || self.x11_dnd_source.is_some() {
             self.dnd.push(WlDndEvent::LocalMotion(x, y));
         } else if data.drag_offer().is_some() {
             self.dnd.push(WlDndEvent::Motion(x, y));
@@ -532,7 +540,7 @@ impl DataDeviceHandler for MyWorld {
         data_device: &wayland_client::protocol::wl_data_device::WlDataDevice,
     ) {
         let data: &DataDeviceData = data_device.data().unwrap();
-        if data.drag_offer().is_none() && self.local_dnd {
+        if (data.drag_offer().is_none() && self.local_dnd) || self.x11_dnd_source.is_some() {
             self.local_dnd = false;
             self.dnd.push(WlDndEvent::LocalLeave);
         } else {
@@ -550,7 +558,22 @@ impl DataDeviceHandler for MyWorld {
         surface: &wayland_client::protocol::wl_surface::WlSurface,
     ) {
         let data: &DataDeviceData = data_device.data().unwrap();
-        if let Some(offer) = data.drag_offer() {
+        if self.x11_dnd_source.is_some() {
+            // When we started the host drag for an X11 source, the compositor
+            // still delivers drag enter events to our data device for our own
+            // Xwayland surfaces. Those are local forwarding events, not a
+            // second W->X drag; treating them as W->X would steal XdndSelection
+            // from the original X11 source and cancel the drag.
+            if let Some(offer) = data.drag_offer() {
+                offer.destroy();
+            }
+            self.local_dnd = true;
+            self.dnd.push(WlDndEvent::LocalEnter {
+                surface: surface.data::<Entity>().copied(),
+                x,
+                y,
+            });
+        } else if let Some(offer) = data.drag_offer() {
             self.dnd.push(WlDndEvent::Enter(offer));
         } else {
             self.local_dnd = true;
@@ -573,8 +596,10 @@ impl DataSourceHandler for MyWorld {
         fd: smithay_client_toolkit::data_device_manager::WritePipe,
     ) {
         if self.is_x11_dnd_source(source) {
+            log::debug!("x11 dnd source send request: {mime}");
             self.x11_dnd.requests.push((mime, fd));
         } else {
+            log::debug!("clipboard source send request: {mime}");
             self.clipboard.requests.push((mime, fd));
         }
     }

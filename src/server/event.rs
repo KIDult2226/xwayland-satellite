@@ -784,6 +784,7 @@ impl Event for client::wl_pointer::Event {
                             state.last_press = Some(crate::server::dnd::LastPress {
                                 serial,
                                 surface,
+                                entity,
                                 seat,
                                 touch: false,
                                 touch_id: None,
@@ -1004,6 +1005,7 @@ impl Event for client::wl_touch::Event {
                             new_press = Some(crate::server::dnd::LastPress {
                                 serial,
                                 surface: (*surface).clone(),
+                                entity: s_entity,
                                 seat,
                                 touch: true,
                                 touch_id: Some(id as i32),

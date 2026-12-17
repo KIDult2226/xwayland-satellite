@@ -618,6 +618,10 @@ impl XState {
     }
 
     fn finish_x11_source(&mut self, server_state: &mut RealServerState, success: bool) {
+        debug!(
+            "finish_x11_source success={success} target={}",
+            self.dnd.x11_target.is_some()
+        );
         if let (Some(source), Some(proxy)) = (self.dnd.x11_source.as_ref(), self.dnd.proxy) {
             let flags = u32::from(success);
             let action = self.atoms.xdnd_action_copy.resource_id();
@@ -691,7 +695,7 @@ impl XState {
             warn!("Failed to query XdndSelection TARGETS: {e:?}");
             self.end_x11_drag(server_state);
         } else {
-            debug!("new X11 XDND source {owner:?}");
+            debug!("new X11 XDND source {owner:?} timestamp {timestamp}");
         }
     }
 
@@ -742,6 +746,7 @@ impl XState {
             return;
         }
         let names: Vec<String> = targets.iter().map(|(name, _, _)| name.clone()).collect();
+        debug!("starting X11 XDND selection time {timestamp} mimes {names:?}");
         let selection = Rc::new(Selection::new_xdnd(
             self.connection.clone(),
             self.dnd.x11_window,
@@ -906,6 +911,10 @@ impl XState {
         if self.dnd.x11_source.is_none() {
             return;
         }
+        debug!(
+            "Wayland drag source cancelled (x11_target={})",
+            self.dnd.x11_target.is_some()
+        );
         // A client-local drop also emits wl_data_source.cancelled; that is handled through
         // the forwarded X11 target instead.
         if self.dnd.x11_target.is_some() {
@@ -915,6 +924,7 @@ impl XState {
     }
 
     fn handle_source_dropped(&mut self) {
+        debug!("Wayland drag source dropped");
         if let Some(source) = self.dnd.x11_source.as_mut() {
             source.wayland_dropped = true;
             source.deadline = Some(Instant::now() + Duration::from_secs(5));
@@ -922,6 +932,10 @@ impl XState {
     }
 
     fn handle_source_finished(&mut self, server_state: &mut RealServerState) {
+        debug!(
+            "Wayland drag source finished (x11_target={})",
+            self.dnd.x11_target.is_some()
+        );
         let Some(source) = self.dnd.x11_source.as_mut() else {
             return;
         };
@@ -1169,6 +1183,11 @@ impl XState {
         if event.requestor() != self.dnd.x11_window {
             return;
         }
+        debug!(
+            "XDND SelectionNotify target={} property={:?}",
+            get_atom_name(&self.connection, event.target()),
+            event.property()
+        );
         if event.target() == self.atoms.targets {
             if event.property() == x::ATOM_NONE {
                 debug!("XdndSelection TARGETS request refused");
@@ -1195,13 +1214,17 @@ impl XState {
                 Err(e) => warn!("Failed to read XdndSelection targets: {e:?}"),
             }
         } else if event.property() == x::ATOM_NONE {
+            debug!(
+                "XDND selection notify refused for target {}",
+                get_atom_name(&self.connection, event.target())
+            );
             if let Some(selection) = self
                 .dnd
                 .x11_source
                 .as_ref()
                 .and_then(|s| s.selection.clone())
             {
-                selection.fail_pending();
+                selection.fail_pending_target(event.target());
             }
         } else if let Some(selection) = self
             .dnd
