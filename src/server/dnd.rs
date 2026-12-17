@@ -184,20 +184,24 @@ impl<S: X11Selection> InnerServerState<S> {
         if let Some(target) = state.target.take() {
             out.push(DndEvent::SourceTarget(target));
         }
-        if state.cancelled {
-            state.cancelled = false;
-            out.push(DndEvent::SourceCancelled);
-        }
-        if state.dropped {
-            state.dropped = false;
-            out.push(DndEvent::SourceDropped);
-        }
-        if state.finished {
-            state.finished = false;
-            out.push(DndEvent::SourceFinished);
-        }
         if let Some(action) = state.action.take() {
             out.push(DndEvent::SourceAction(action));
+        }
+        let dropped = std::mem::take(&mut state.dropped);
+        let cancelled = std::mem::take(&mut state.cancelled);
+        let finished = std::mem::take(&mut state.finished);
+        // `dnd_drop_performed` only records the physical release; a rejected
+        // drop can still deliver `cancelled` in the same batch. Keep both, in
+        // order, and process cancel before finish so a same-batch cancel is
+        // never turned into a false success.
+        if dropped {
+            out.push(DndEvent::SourceDropped);
+        }
+        if cancelled {
+            out.push(DndEvent::SourceCancelled);
+        }
+        if finished {
+            out.push(DndEvent::SourceFinished);
         }
         out
     }

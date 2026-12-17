@@ -12,6 +12,8 @@ use wayland_client::protocol::wl_data_device_manager::DndAction;
 use xcb::{Raw, Xid, XidNew, x};
 
 const XDND_VERSION: u32 = 5;
+/// X11 keysym for Escape (XK_Escape).
+const XK_ESCAPE: u32 = 0xff1b;
 
 struct Target {
     /// Window named in XDND messages.
@@ -31,22 +33,25 @@ struct WlDrag {
     awaiting_status: bool,
     moved_while_waiting: bool,
     accepted: bool,
+    offer_actions_sent: bool,
     dropped: bool,
     drop_deadline: Option<Instant>,
 }
 
 /// An active X11 drag source (X11 -> Wayland), seen through our XDND proxy window.
 struct X11Source {
-    /// XdndSelection owner from XFixes (GTK3 uses a private IPC window here).
+    /// XdndSelection owner from XFixes. XDND defines the source window as the
+    /// XdndSelection owner; GTK uses the same window for both.
     owner: x::Window,
-    /// Source window announced in XdndEnter/Position (receives XdndStatus/Finished).
-    source_window: Option<x::Window>,
     /// Whether the Wayland drag was started from a touch press.
     touch: bool,
     /// Serial of the Wayland press that started this drag (for same-gesture checks).
     press_serial: Option<u32>,
     /// Synthetic release was already sent to the X11 source for this drag.
     synthetic_release_sent: bool,
+    /// The Wayland drag reported a drop, so the physical release was consumed
+    /// by the Wayland DnD grab rather than delivered to the X11 source.
+    release_consumed: bool,
     /// TARGETS list returned by the X11 selection owner, used if XdndEnter omits types.
     targets_atoms: Option<Vec<x::Atom>>,
     version: u32,
@@ -67,11 +72,11 @@ struct X11Source {
 
 impl X11Source {
     fn target_window(&self) -> x::Window {
-        self.source_window.unwrap_or(self.owner)
+        self.owner
     }
 
     fn matches_sender(&self, window: x::Window) -> bool {
-        window == self.owner || self.source_window == Some(window) || self.source_window.is_none()
+        window != x::WINDOW_NONE && window == self.owner
     }
 }
 
@@ -155,6 +160,56 @@ fn xdnd_enter_message(version: u32, types: &[x::Atom]) -> [u32; 4] {
     let more = (types.len() > 3) as u32;
     let t = |i: usize| types.get(i).map(|a| a.resource_id()).unwrap_or(0);
     [(version << 24) | more, t(0), t(1), t(2)]
+}
+
+/// Payload words passed to `send_xdnd` for XdndDrop: `send_xdnd` prepends the
+/// source XID as data.l[0], so data.l[1] is reserved and data.l[2] is the
+/// timestamp here.
+fn xdnd_drop_message(timestamp: u32) -> [u32; 4] {
+    [0, timestamp, 0, 0]
+}
+
+/// XdndFinished data: a rejected drop (v5) must carry action None.
+fn xdnd_finished_message(target: u32, success: bool, action: x::Atom) -> [u32; 5] {
+    let action = if success { action.resource_id() } else { 0 };
+    [target, u32::from(success), action, 0, 0]
+}
+
+/// A source version is usable only if the target supports it (2..=5 here);
+/// XDND says to ignore a source announcing a higher version than we support.
+fn accept_source_version(version: u32) -> Option<u32> {
+    (2..=XDND_VERSION).contains(&version).then_some(version)
+}
+
+/// Build a ButtonRelease event. xcb 1.7.1 aliases `ButtonReleaseEvent` to
+/// `ButtonPressEvent` and only generates the opcode-4 constructor, so the
+/// identical wire layout needs its response type byte patched to opcode 5.
+fn button_release_event(
+    root: x::Window,
+    window: x::Window,
+    root_x: i16,
+    root_y: i16,
+    state: x::KeyButMask,
+) -> x::ButtonReleaseEvent {
+    let event = x::ButtonPressEvent::new(
+        1,
+        x::CURRENT_TIME,
+        root,
+        window,
+        x::WINDOW_NONE,
+        root_x,
+        root_y,
+        0,
+        0,
+        state,
+        true,
+    );
+    // SAFETY: `x::ButtonReleaseEvent` is a type alias for `ButtonPressEvent`;
+    // both are a fixed 32-byte event whose first byte is the response type.
+    unsafe {
+        *(event.as_raw() as *mut u8) = 5;
+    }
+    event
 }
 
 /// X11 atom name used to advertise a Wayland MIME type.
@@ -453,6 +508,7 @@ impl XState {
                         awaiting_status: false,
                         moved_while_waiting: false,
                         accepted: false,
+                        offer_actions_sent: false,
                         dropped: false,
                         drop_deadline: None,
                     });
@@ -495,7 +551,7 @@ impl XState {
                                 self.dnd.window,
                                 target,
                                 self.atoms.xdnd_drop,
-                                [0, x::CURRENT_TIME, 0, 0],
+                                xdnd_drop_message(x::CURRENT_TIME),
                             );
                         }
                         target => {
@@ -630,11 +686,11 @@ impl XState {
         };
         let destination = source.target_window();
         let flags = 2 | u32::from(accepted);
-        let action = self.atoms.xdnd_action_copy.resource_id();
-        debug!(
-            "sending XdndStatus to {destination:?} accepted={accepted} proxy={:?}",
-            proxy
-        );
+        let action = if accepted {
+            self.atoms.xdnd_action_copy.resource_id()
+        } else {
+            0
+        };
         self.send_xdnd_message(
             destination,
             self.atoms.xdnd_status,
@@ -687,14 +743,109 @@ impl XState {
         }
     }
 
+    /// Look up the current X11 keycode for Escape in the server keymap.
+    fn keycode_for_keysym(&self, keysym: u32) -> Option<x::Keycode> {
+        let setup = self.connection.get_setup();
+        let min = setup.min_keycode();
+        let max = setup.max_keycode();
+        let count = max.checked_sub(min)?.checked_add(1)?;
+        let reply = self
+            .connection
+            .wait_for_reply(self.connection.send_request(&x::GetKeyboardMapping {
+                first_keycode: min,
+                count,
+            }))
+            .ok()?;
+        let per = reply.keysyms_per_keycode() as usize;
+        if per == 0 {
+            return None;
+        }
+        let index = reply.keysyms().iter().position(|sym| *sym == keysym)?;
+        Some(min.wrapping_add((index / per) as u8))
+    }
+
+    /// Cancel the current X11 XDND source by delivering a directed Escape
+    /// key press to its IPC/source window. GTK3's X11 drag source only runs
+    /// `gtk_drag_end` (ungrab) and destroys its drag window on a real cancel
+    /// or button-release path; `XdndFinished` alone leaves its DND popup
+    /// mapped and its device grab active. Escape does not fabricate a button
+    /// release, so a pointer that is still physically down is left alone.
+    fn send_synthetic_escape(&mut self, server_state: &RealServerState) -> bool {
+        let Some(source) = self.dnd.x11_source.as_ref() else {
+            return false;
+        };
+        // Only cancel the current, properly entered drag with the same
+        // recorded press; never send keys to an unrelated or finished gesture.
+        if !source.entered || !source.wayland_started {
+            return false;
+        }
+        let Some(press_serial) = source.press_serial else {
+            return false;
+        };
+        let same_press = server_state
+            .last_press
+            .as_ref()
+            .is_some_and(|p| p.serial == press_serial);
+        if !same_press {
+            return false;
+        }
+        let window = source.target_window();
+        let Some(keycode) = self.keycode_for_keysym(XK_ESCAPE) else {
+            warn!("could not resolve Escape keycode to cancel XDND source");
+            return false;
+        };
+        let Some((_, root, root_x, root_y)) = self.x11_pointer_state() else {
+            return false;
+        };
+        let event = x::KeyPressEvent::new(
+            keycode,
+            x::CURRENT_TIME,
+            root,
+            window,
+            x::WINDOW_NONE,
+            root_x,
+            root_y,
+            0,
+            0,
+            x::KeyButMask::empty(),
+            true,
+        );
+        if let Err(e) = self.connection.send_and_check_request(&x::SendEvent {
+            propagate: false,
+            destination: x::SendEventDest::Window(window),
+            event_mask: x::EventMask::empty(),
+            event: &event,
+        }) {
+            debug!("failed to send synthetic X11 Escape to {window:?}: {e:?}");
+            return false;
+        }
+        debug!("sent synthetic X11 Escape to {window:?} to cancel drag source");
+        true
+    }
+
+    /// Cancel the X11 source drag through GTK's own cancel path without
+    /// fabricating a button release.
+    fn cancel_x11_source(&mut self, server_state: &mut RealServerState) {
+        if self.dnd.x11_source.is_none() {
+            return;
+        }
+        let _ = self.send_synthetic_escape(server_state);
+        self.end_x11_drag(server_state);
+    }
+
     /// Deliver the physical release swallowed by the Wayland DnD grab to the
     /// X11 source that still owns the button grab. Only sent for the same
-    /// still-active press and only while Xwayland still reports button 1 down.
+    /// still-active press after a Wayland drop consumed the release, and only
+    /// while Xwayland still reports button 1 down (no natural release yet).
     fn send_synthetic_button_release(&mut self, server_state: &RealServerState) -> bool {
         let Some(source) = self.dnd.x11_source.as_mut() else {
             return false;
         };
-        if source.synthetic_release_sent || !source.wayland_started || source.touch {
+        if source.synthetic_release_sent
+            || !source.wayland_started
+            || source.touch
+            || !source.release_consumed
+        {
             return false;
         }
         let Some(press_serial) = source.press_serial else {
@@ -717,23 +868,7 @@ impl XState {
             Some(s) => s.target_window(),
             None => return false,
         };
-        let event = x::ButtonPressEvent::new(
-            1,
-            x::CURRENT_TIME,
-            root,
-            window,
-            x::WINDOW_NONE,
-            root_x,
-            root_y,
-            0,
-            0,
-            x::KeyButMask::BUTTON1,
-            true,
-        );
-        // ButtonRelease uses the ButtonPress wire layout with event opcode 5.
-        unsafe {
-            *(event.as_raw() as *mut u8) = 5;
-        }
+        let event = button_release_event(root, window, root_x, root_y, x::KeyButMask::BUTTON1);
         if let Err(e) = self.connection.send_and_check_request(&x::SendEvent {
             propagate: false,
             destination: x::SendEventDest::Window(window),
@@ -774,8 +909,6 @@ impl XState {
         }
         let release_sent = self.send_synthetic_button_release(server_state);
         if let (Some((entered, destination)), Some(proxy)) = (source_state, self.dnd.proxy) {
-            let flags = u32::from(success);
-            let action = self.atoms.xdnd_action_copy.resource_id();
             let target_id = if entered {
                 proxy.resource_id()
             } else {
@@ -788,7 +921,7 @@ impl XState {
             self.send_xdnd_message(
                 destination,
                 self.atoms.xdnd_finished,
-                [target_id, flags, action, 0, 0],
+                xdnd_finished_message(target_id, success, self.atoms.xdnd_action_copy),
             );
         }
         self.end_x11_drag(server_state);
@@ -827,10 +960,10 @@ impl XState {
         let action = self.atoms.xdnd_action_copy;
         self.dnd.x11_source = Some(X11Source {
             owner,
-            source_window: None,
             touch: false,
             press_serial: None,
             synthetic_release_sent: false,
+            release_consumed: false,
             targets_atoms: None,
             version: 0,
             mimes: Vec::new(),
@@ -962,17 +1095,16 @@ impl XState {
             debug!("ignoring XdndEnter from unknown source {source_window:?}");
             return;
         }
-        source.source_window = Some(source_window);
+        let version = data[1] >> 24;
+        let Some(version) = accept_source_version(version) else {
+            warn!("ignoring XDND source with unsupported version {version}");
+            return;
+        };
         debug!(
             "XdndEnter from source_window {source_window:?} (selection owner {:?})",
             source.owner
         );
-        let version = data[1] >> 24;
-        if version < 2 {
-            warn!("ignoring XDND source with unsupported version {version}");
-            return;
-        }
-        source.version = version.min(XDND_VERSION);
+        source.version = version;
         source.entered = true;
         let atoms: Vec<x::Atom> = if data[1] & 1 == 0 {
             [data[2], data[3], data[4]]
@@ -1029,11 +1161,8 @@ impl XState {
         let Some(source) = self.dnd.x11_source.as_mut() else {
             return;
         };
-        if !source.matches_sender(sender) {
+        if !source.entered || !source.matches_sender(sender) {
             return;
-        }
-        if source.source_window.is_none() {
-            source.source_window = Some(sender);
         }
         let pos = (
             (data[2] >> 16) as u16 as i16,
@@ -1047,12 +1176,13 @@ impl XState {
 
     fn handle_source_leave(&mut self, data: [u32; 5], server_state: &mut RealServerState) {
         let sender = x::Window::new(data[0]);
-        let Some(source) = self.dnd.x11_source.as_ref() else {
+        let Some(source) = self.dnd.x11_source.as_mut() else {
             return;
         };
-        if !source.matches_sender(sender) {
+        if !source.entered || !source.matches_sender(sender) {
             return;
         }
+        source.entered = false;
         debug!("X11 XDND source sent XdndLeave");
         if !source.wayland_started {
             self.end_x11_drag(server_state);
@@ -1064,14 +1194,11 @@ impl XState {
         let Some(source) = self.dnd.x11_source.as_mut() else {
             return;
         };
-        if !source.matches_sender(sender) {
+        if !source.entered || !source.matches_sender(sender) {
             return;
         }
-        if source.source_window.is_none() {
-            source.source_window = Some(sender);
-        }
         source.dropped = true;
-        source.timestamp = data[1];
+        source.timestamp = data[2];
         source.deadline = Some(Instant::now() + Duration::from_secs(5));
         let Some(target) = self.dnd.x11_target.as_mut() else {
             if source.wayland_finished {
@@ -1094,7 +1221,7 @@ impl XState {
                     proxy,
                     &t,
                     self.atoms.xdnd_drop,
-                    [0, timestamp, 0, 0],
+                    xdnd_drop_message(timestamp),
                 );
             }
         } else {
@@ -1123,13 +1250,29 @@ impl XState {
         if self.dnd.x11_target.is_some() {
             return;
         }
-        self.finish_x11_source(server_state, false);
+        // `dnd_drop_performed` records a physical release; a rejected drop
+        // may follow it with `cancelled` in the same batch. In that case the
+        // release was consumed by the DnD grab and a normal rejected finish
+        // (including the synthetic release) is safe. Without a recorded
+        // physical release this is a raw cancel (e.g. Escape while held):
+        // use GTK's cancel path without fabricating a button release.
+        let release_recorded = self
+            .dnd
+            .x11_source
+            .as_ref()
+            .is_some_and(|s| s.release_consumed || s.dropped);
+        if release_recorded {
+            self.finish_x11_source(server_state, false);
+        } else {
+            self.cancel_x11_source(server_state);
+        }
     }
 
     fn handle_source_dropped(&mut self) {
         debug!("Wayland drag source dropped");
         if let Some(source) = self.dnd.x11_source.as_mut() {
             source.wayland_dropped = true;
+            source.release_consumed = true;
             source.deadline = Some(Instant::now() + Duration::from_secs(5));
         }
     }
@@ -1143,6 +1286,7 @@ impl XState {
             return;
         };
         source.wayland_finished = true;
+        source.release_consumed = true;
         if self.dnd.x11_target.is_some() {
             return;
         }
@@ -1185,19 +1329,12 @@ impl XState {
     }
 
     fn handle_local_position(&mut self, window: x::Window, pos: (i16, i16)) {
-        let Some((source_owner, source_window)) = self
-            .dnd
-            .x11_source
-            .as_ref()
-            .map(|s| (s.owner, s.source_window))
-        else {
+        let Some(source_owner) = self.dnd.x11_source.as_ref().map(|s| s.owner) else {
             return;
         };
-        let new_target = self.find_xdnd_target(window, pos).filter(|t| {
-            t.window != source_owner
-                && Some(t.window) != source_window
-                && Some(t.window) != self.dnd.proxy
-        });
+        let new_target = self
+            .find_xdnd_target(window, pos)
+            .filter(|t| t.window != source_owner && Some(t.window) != self.dnd.proxy);
         let Some(new_target) = new_target else {
             self.handle_local_leave();
             return;
@@ -1281,6 +1418,9 @@ impl XState {
     }
 
     fn handle_local_drop(&mut self, server_state: &mut RealServerState) {
+        if let Some(source) = self.dnd.x11_source.as_mut() {
+            source.release_consumed = true;
+        }
         let Some(target) = self.dnd.x11_target.as_mut() else {
             return;
         };
@@ -1311,7 +1451,7 @@ impl XState {
             proxy,
             &t,
             self.atoms.xdnd_drop,
-            [0, timestamp, 0, 0],
+            xdnd_drop_message(timestamp),
         );
     }
 
@@ -1319,11 +1459,12 @@ impl XState {
         let Some(target) = self.dnd.x11_target.as_mut() else {
             return;
         };
-        if target.window.resource_id() != data[0] {
+        if target.window.resource_id() != data[0] || !target.awaiting_status || target.dropped {
             return;
         }
         target.awaiting_status = false;
-        target.accepted = data[1] & 1 != 0;
+        target.accepted =
+            data[1] & 1 != 0 && data[4] == self.atoms.xdnd_action_copy.resource_id();
         let moved = target.moved_while_waiting;
         if moved {
             self.send_forwarded_position();
@@ -1335,10 +1476,14 @@ impl XState {
         let Some(target) = self.dnd.x11_target.as_ref() else {
             return;
         };
-        if target.window.resource_id() != data[0] {
+        if target.window.resource_id() != data[0] || !target.dropped {
             return;
         }
-        let success = data[1] & 1 != 0;
+        // Version < 5 sources treat XdndFinished as successful
+        // unconditionally. Version 5 requires the success bit and the
+        // negotiated Copy action.
+        let success = target.version < 5
+            || (data[1] & 1 != 0 && data[2] == self.atoms.xdnd_action_copy.resource_id());
         if self.dnd.x11_source.is_some() {
             self.finish_x11_source(server_state, success);
         } else {
@@ -1484,11 +1629,21 @@ impl XState {
                         return true;
                     }
                     if e.r#type() == self.atoms.xdnd_status {
-                        let accepted = data[1] & 1 != 0;
+                        if drag.dropped || !drag.awaiting_status {
+                            return true;
+                        }
+                        let copy = self.atoms.xdnd_action_copy.resource_id();
+                        let accepted = data[1] & 1 != 0 && data[4] == copy;
                         drag.awaiting_status = false;
-                        if accepted != drag.accepted && !drag.dropped {
+                        if accepted != drag.accepted
+                            || (!accepted && !drag.offer_actions_sent)
+                        {
                             drag.accepted = accepted;
-                            let mime = accepted.then(|| drag.mimes[0].0.clone());
+                            let mime = if accepted {
+                                drag.mimes.first().map(|(m, _)| m.clone())
+                            } else {
+                                None
+                            };
                             debug!("XDND target accepts: {mime:?}");
                             drag.offer.accept_mime_type(drag.offer.serial, mime);
                             drag.offer.set_actions(
@@ -1497,16 +1652,34 @@ impl XState {
                                 } else {
                                     DndAction::empty()
                                 },
-                                DndAction::Copy,
+                                if accepted {
+                                    DndAction::Copy
+                                } else {
+                                    DndAction::empty()
+                                },
                             );
+                            drag.offer_actions_sent = true;
                         }
-                        if drag.moved_while_waiting && !drag.dropped {
+                        if drag.moved_while_waiting {
                             self.send_position();
                         }
                     } else if e.r#type() == self.atoms.xdnd_finished {
-                        debug!("XDND finished");
-                        if drag.dropped {
+                        if !drag.dropped {
+                            debug!("ignoring XdndFinished before drop");
+                            return true;
+                        }
+                        let copy = self.atoms.xdnd_action_copy.resource_id();
+                        let version = drag.target.as_ref().map(|t| t.version).unwrap_or(0);
+                        // Version < 5 treats the finish as successful. Version
+                        // 5 requires the success bit and the negotiated Copy
+                        // action; a rejected finish only cleans up the offer.
+                        let success = drag.accepted
+                            && (version < 5 || (data[1] & 1 != 0 && data[2] == copy));
+                        if success {
+                            debug!("XDND finished");
                             drag.offer.finish();
+                        } else {
+                            debug!("XDND drop rejected by target");
                         }
                         self.end_drag();
                     }
@@ -1589,7 +1762,16 @@ impl XState {
             .is_some_and(|s| s.deadline.is_some_and(|t| now >= t));
         if x11_expired {
             warn!("X11 XDND drag timed out");
-            self.finish_x11_source(server_state, false);
+            let awaiting_drop_finish = self
+                .dnd
+                .x11_source
+                .as_ref()
+                .is_some_and(|s| s.dropped || s.release_consumed);
+            if awaiting_drop_finish {
+                self.finish_x11_source(server_state, false);
+            } else {
+                self.cancel_x11_source(server_state);
+            }
         }
     }
 
@@ -1770,5 +1952,42 @@ mod tests {
             xdnd_enter_message(3, &types),
             [(3 << 24) | 1, 0x100, 0x101, 0x102]
         );
+    }
+
+    #[test]
+    fn drop_timestamp_is_data2_and_finished_action_none_on_reject() {
+        assert_eq!(xdnd_drop_message(0x1234), [0, 0x1234, 0, 0]);
+        let action = x::Atom::new(0x41);
+        assert_eq!(
+            xdnd_finished_message(0x10, false, action),
+            [0x10, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            xdnd_finished_message(0x10, true, action),
+            [0x10, 1, 0x41, 0, 0]
+        );
+    }
+
+    #[test]
+    fn source_version_validation() {
+        assert_eq!(accept_source_version(0), None);
+        assert_eq!(accept_source_version(1), None);
+        assert_eq!(accept_source_version(2), Some(2));
+        assert_eq!(accept_source_version(5), Some(5));
+        assert_eq!(accept_source_version(6), None);
+    }
+
+    #[test]
+    fn button_release_uses_release_opcode() {
+        let event = button_release_event(
+            x::Window::new(1),
+            x::Window::new(2),
+            1,
+            2,
+            x::KeyButMask::BUTTON1,
+        );
+        assert_eq!(event.response_type(), 5);
+        assert_eq!(event.event(), x::Window::new(2));
+        assert_eq!(event.detail(), 1);
     }
 }

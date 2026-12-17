@@ -282,6 +282,7 @@ struct State {
     data_device: Option<WlDataDevice>,
     drag_accepted: Option<String>,
     drag_finished: bool,
+    drag_offer_actions: Option<(u32, u32)>,
     drag_source: Option<WlDataSource>,
     drag_serial: Option<u32>,
     primary_man: Option<ZwpPrimarySelectionDeviceManagerV1>,
@@ -320,6 +321,7 @@ impl Default for State {
             data_device: None,
             drag_accepted: None,
             drag_finished: false,
+            drag_offer_actions: None,
             drag_source: None,
             drag_serial: None,
             xdg_activation: None,
@@ -853,6 +855,7 @@ impl Server {
         dev.enter(25, surface, x, y, Some(&offer));
         self.state.drag_accepted = None;
         self.state.drag_finished = false;
+        self.state.drag_offer_actions = None;
         self.display.flush_clients().unwrap();
     }
 
@@ -875,6 +878,11 @@ impl Server {
 
     pub fn drag_finished(&self) -> bool {
         self.state.drag_finished
+    }
+
+    /// Last wl_data_offer.set_actions (dnd_actions, preferred_action).
+    pub fn drag_offer_actions(&self) -> Option<(u32, u32)> {
+        self.state.drag_offer_actions
     }
 
     #[track_caller]
@@ -1486,7 +1494,12 @@ impl Dispatch<WlDataOffer, Vec<PasteData>> for State {
             wl_data_offer::Request::Accept { mime_type, .. } => {
                 state.drag_accepted = mime_type;
             }
-            wl_data_offer::Request::SetActions { .. } => {}
+            wl_data_offer::Request::SetActions {
+                dnd_actions,
+                preferred_action,
+            } => {
+                state.drag_offer_actions = Some((dnd_actions.into(), preferred_action.into()));
+            }
             wl_data_offer::Request::Finish => {
                 state.drag_finished = true;
             }

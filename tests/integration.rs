@@ -1519,6 +1519,260 @@ fn drag_from_wayland() {
 }
 
 #[test]
+fn drag_from_wayland_reject_clears_offer_actions() {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+    let window = connection.new_window(connection.root, 0, 0, 20, 20, false);
+    let surface = f.map_as_toplevel(&mut connection, window);
+    let aware = xdnd_atom(&connection, b"XdndAware");
+    let enter = xdnd_atom(&connection, b"XdndEnter");
+    let position = xdnd_atom(&connection, b"XdndPosition");
+    let status = xdnd_atom(&connection, b"XdndStatus");
+    let drop = xdnd_atom(&connection, b"XdndDrop");
+    let leave = xdnd_atom(&connection, b"XdndLeave");
+    connection.set_property(window, x::ATOM_ATOM, aware, &[5u32]);
+    f.testwl.start_drag(
+        surface,
+        5.0,
+        5.0,
+        vec![testwl::PasteData {
+            mime_type: "text/uri-list".into(),
+            data: b"file:///tmp/a.txt\r\n".to_vec(),
+        }],
+    );
+    f.wait_and_dispatch();
+
+    let mut source_window = None;
+    for _ in 0..50 {
+        f.wait_and_dispatch();
+        while let Some(event) = connection.poll_for_event().unwrap() {
+            let xcb::Event::X(x::Event::ClientMessage(e)) = event else {
+                continue;
+            };
+            let x::ClientMessageData::Data32(data) = e.data() else {
+                continue;
+            };
+            if e.window() == window && e.r#type() == enter {
+                source_window = Some(<x::Window as xcb::XidNew>::new(data[0]));
+            } else if e.window() == window && e.r#type() == position {
+                assert_eq!(data[4], xdnd_atom(&connection, b"XdndActionCopy").resource_id());
+            }
+        }
+        if source_window.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let source_window = source_window.expect("no XdndEnter received");
+    send_xdnd_client_message(
+        &connection,
+        source_window,
+        status,
+        [window.resource_id(), 0, 0, 0, 0],
+    );
+    f.wait_and_dispatch();
+    assert_eq!(f.testwl.drag_accepted(), None);
+    assert_eq!(f.testwl.drag_offer_actions(), Some((0, 0)));
+
+    f.testwl.drop_drag();
+    let mut saw_drop = false;
+    let mut saw_leave = false;
+    for _ in 0..50 {
+        f.wait_and_dispatch();
+        while let Some(event) = connection.poll_for_event().unwrap() {
+            let xcb::Event::X(x::Event::ClientMessage(e)) = event else {
+                continue;
+            };
+            if e.window() == window && e.r#type() == drop {
+                saw_drop = true;
+            }
+            if e.window() == window && e.r#type() == leave {
+                saw_leave = true;
+            }
+        }
+        if saw_leave {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(saw_leave, "rejected drop did not send XdndLeave");
+    assert!(!saw_drop, "rejected drop must not send XdndDrop");
+    assert!(!f.testwl.drag_finished());
+}
+
+#[test]
+fn drag_from_wayland_v5_finished_requires_success_and_copy() {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+    let window = connection.new_window(connection.root, 0, 0, 20, 20, false);
+    let surface = f.map_as_toplevel(&mut connection, window);
+    let aware = xdnd_atom(&connection, b"XdndAware");
+    let enter = xdnd_atom(&connection, b"XdndEnter");
+    let status = xdnd_atom(&connection, b"XdndStatus");
+    let drop = xdnd_atom(&connection, b"XdndDrop");
+    let finished = xdnd_atom(&connection, b"XdndFinished");
+    let copy = xdnd_atom(&connection, b"XdndActionCopy");
+    connection.set_property(window, x::ATOM_ATOM, aware, &[5u32]);
+    f.testwl.start_drag(
+        surface,
+        5.0,
+        5.0,
+        vec![testwl::PasteData {
+            mime_type: "text/uri-list".into(),
+            data: b"file:///tmp/a.txt\r\n".to_vec(),
+        }],
+    );
+    f.wait_and_dispatch();
+    let mut source_window = None;
+    for _ in 0..50 {
+        f.wait_and_dispatch();
+        while let Some(event) = connection.poll_for_event().unwrap() {
+            let xcb::Event::X(x::Event::ClientMessage(e)) = event else {
+                continue;
+            };
+            let x::ClientMessageData::Data32(data) = e.data() else {
+                continue;
+            };
+            if e.window() == window && e.r#type() == enter {
+                source_window = Some(<x::Window as xcb::XidNew>::new(data[0]));
+            }
+        }
+        if source_window.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let source_window = source_window.expect("no XdndEnter received");
+    send_xdnd_client_message(
+        &connection,
+        source_window,
+        status,
+        [window.resource_id(), 1, 0, 0, copy.resource_id()],
+    );
+    f.wait_and_dispatch();
+    f.testwl.drop_drag();
+    for _ in 0..50 {
+        f.wait_and_dispatch();
+        let mut got_drop = false;
+        while let Some(event) = connection.poll_for_event().unwrap() {
+            if let xcb::Event::X(x::Event::ClientMessage(e)) = event
+                && e.window() == window
+                && e.r#type() == drop
+            {
+                got_drop = true;
+            }
+        }
+        if got_drop {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // v5 success bit set but action is None/wrong -> rejected, cleanup only.
+    send_xdnd_client_message(
+        &connection,
+        source_window,
+        finished,
+        [window.resource_id(), 1, 0, 0, 0],
+    );
+    f.wait_and_dispatch();
+    assert!(
+        !f.testwl.drag_finished(),
+        "v5 XdndFinished with non-Copy action reported success"
+    );
+    // Late correct finish after end must not resurrect the offer.
+    send_xdnd_client_message(
+        &connection,
+        source_window,
+        finished,
+        [window.resource_id(), 1, copy.resource_id(), 0, 0],
+    );
+    f.wait_and_dispatch();
+    assert!(!f.testwl.drag_finished());
+}
+
+#[test]
+fn drag_from_wayland_v3_finished_uses_old_success_semantics() {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+    let window = connection.new_window(connection.root, 0, 0, 20, 20, false);
+    let surface = f.map_as_toplevel(&mut connection, window);
+    let aware = xdnd_atom(&connection, b"XdndAware");
+    let enter = xdnd_atom(&connection, b"XdndEnter");
+    let status = xdnd_atom(&connection, b"XdndStatus");
+    let drop = xdnd_atom(&connection, b"XdndDrop");
+    let finished = xdnd_atom(&connection, b"XdndFinished");
+    let copy = xdnd_atom(&connection, b"XdndActionCopy");
+    connection.set_property(window, x::ATOM_ATOM, aware, &[3u32]);
+    f.testwl.start_drag(
+        surface,
+        5.0,
+        5.0,
+        vec![testwl::PasteData {
+            mime_type: "text/uri-list".into(),
+            data: b"file:///tmp/a.txt\r\n".to_vec(),
+        }],
+    );
+    f.wait_and_dispatch();
+    let mut source_window = None;
+    for _ in 0..50 {
+        f.wait_and_dispatch();
+        while let Some(event) = connection.poll_for_event().unwrap() {
+            let xcb::Event::X(x::Event::ClientMessage(e)) = event else {
+                continue;
+            };
+            let x::ClientMessageData::Data32(data) = e.data() else {
+                continue;
+            };
+            if e.window() == window && e.r#type() == enter {
+                assert_eq!(data[1] >> 24, 3);
+                source_window = Some(<x::Window as xcb::XidNew>::new(data[0]));
+            }
+        }
+        if source_window.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let source_window = source_window.expect("no XdndEnter received");
+    send_xdnd_client_message(
+        &connection,
+        source_window,
+        status,
+        [window.resource_id(), 1, 0, 0, copy.resource_id()],
+    );
+    f.wait_and_dispatch();
+    f.testwl.drop_drag();
+    for _ in 0..50 {
+        f.wait_and_dispatch();
+        let mut got_drop = false;
+        while let Some(event) = connection.poll_for_event().unwrap() {
+            if let xcb::Event::X(x::Event::ClientMessage(e)) = event
+                && e.window() == window
+                && e.r#type() == drop
+            {
+                got_drop = true;
+            }
+        }
+        if got_drop {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // v3 has no success/action fields: Finished means success regardless.
+    send_xdnd_client_message(
+        &connection,
+        source_window,
+        finished,
+        [window.resource_id(), 0, 0, 0, 0],
+    );
+    f.wait_and_dispatch();
+    assert!(
+        f.testwl.drag_finished(),
+        "v3 XdndFinished must keep legacy success semantics"
+    );
+}
+
+#[test]
 fn drag_from_wayland_mime_atoms() {
     let mut f = Fixture::new();
     let mut connection = Connection::new(&f.display);
@@ -1855,6 +2109,109 @@ fn send_xdnd_client_message(
             event: &x::ClientMessageEvent::new(to, r#type, x::ClientMessageData::Data32(data)),
         })
         .unwrap();
+}
+
+fn xdnd_atom(connection: &Connection, name: &[u8]) -> x::Atom {
+    connection
+        .get_reply(&x::InternAtom {
+            only_if_exists: false,
+            name,
+        })
+        .atom()
+}
+
+/// Start an X11-originated drag: press, take XdndSelection, answer TARGETS,
+/// and wait for the satellite's Wayland drag source.
+fn begin_x11_source_drag(
+    f: &mut Fixture,
+    connection: &mut Connection,
+    window: x::Window,
+    surface: testwl::SurfaceId,
+    serial: u32,
+    targets: &[x::Atom],
+) -> x::Window {
+    f.testwl.move_pointer_to(surface, 5.0, 5.0);
+    f.wait_and_dispatch();
+    f.testwl.pointer_button(serial, 0, 0x110, true);
+    f.wait_and_dispatch();
+    let xdnd_selection = xdnd_atom(connection, b"XdndSelection");
+    connection.set_selection_owner(window, xdnd_selection);
+    f.wait_and_dispatch();
+    let request = loop {
+        match connection.await_event() {
+            xcb::Event::X(x::Event::SelectionRequest(r)) => break r,
+            xcb::Event::X(x::Event::SelectionClear(_))
+            | xcb::Event::X(x::Event::ClientMessage(_))
+            | xcb::Event::X(x::Event::MotionNotify(_))
+            | xcb::Event::X(x::Event::ButtonRelease(_)) => continue,
+            other => panic!("Didn't get selection request event, instead got {other:?}"),
+        }
+    };
+    assert_eq!(request.selection(), xdnd_selection);
+    assert_eq!(request.target(), connection.atoms.targets);
+    connection.set_property(
+        request.requestor(),
+        x::ATOM_ATOM,
+        request.property(),
+        targets,
+    );
+    connection.send_selection_notify(&request);
+    f.wait_and_dispatch();
+    for _ in 0..20 {
+        f.wait_and_dispatch();
+        if f.testwl.drag_started() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(f.testwl.drag_started(), "satellite did not start drag");
+    find_xdnd_proxy(connection)
+}
+
+/// Pump the fixture for a short fixed window and collect XDND client messages,
+/// ButtonRelease events, and KeyPress events delivered to the test client.
+fn pump_events(
+    f: &mut Fixture,
+    connection: &mut Connection,
+    wait_ms: u64,
+) -> (
+    Vec<(x::Window, x::Atom, [u32; 5])>,
+    usize,
+    Vec<(x::Window, x::Keycode)>,
+) {
+    let start = Instant::now();
+    let mut messages = Vec::new();
+    let mut releases = 0;
+    let mut keys = Vec::new();
+    loop {
+        f.wait_and_dispatch();
+        while let Some(event) = connection.poll_for_event().unwrap() {
+            match event {
+                xcb::Event::X(x::Event::ClientMessage(e)) => {
+                    if let x::ClientMessageData::Data32(data) = e.data() {
+                        messages.push((e.window(), e.r#type(), data));
+                    }
+                }
+                xcb::Event::X(x::Event::ButtonRelease(_)) => releases += 1,
+                xcb::Event::X(x::Event::KeyPress(e)) => keys.push((e.event(), e.detail())),
+                _ => {}
+            }
+        }
+        if start.elapsed() >= Duration::from_millis(wait_ms) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    (messages, releases, keys)
+}
+
+fn pump_xdnd_events(
+    f: &mut Fixture,
+    connection: &mut Connection,
+    wait_ms: u64,
+) -> (Vec<(x::Window, x::Atom, [u32; 5])>, usize) {
+    let (messages, releases, _) = pump_events(f, connection, wait_ms);
+    (messages, releases)
 }
 
 #[test]
@@ -2255,7 +2612,6 @@ fn drag_from_x11_touch_serial_and_cancel() {
             .atom()
     };
     let xdnd_selection = intern(b"XdndSelection");
-    let xdnd_finished = intern(b"XdndFinished");
     let xdnd_enter = intern(b"XdndEnter");
     let uri_list = intern(b"text/uri-list");
 
@@ -2290,30 +2646,690 @@ fn drag_from_x11_touch_serial_and_cancel() {
     assert!(f.testwl.drag_started(), "touch drag did not start");
     assert_eq!(f.testwl.drag_serial(), Some(88));
 
-    let mut got_finished = false;
+    let mut got_escape = false;
+    let mut releases = 0;
     f.testwl.drag_source_cancelled();
+    for _ in 0..50 {
+        f.wait_and_dispatch();
+        while let Some(event) = connection.poll_for_event().unwrap() {
+            match event {
+                xcb::Event::X(x::Event::KeyPress(e)) if e.event() == window => {
+                    got_escape = true;
+                }
+                xcb::Event::X(x::Event::ButtonRelease(_)) => releases += 1,
+                _ => {}
+            }
+        }
+        if got_escape {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        got_escape,
+        "cancelled Wayland drag did not cancel X11 source via directed Escape"
+    );
+    assert_eq!(releases, 0, "touch cancel synthesized a button release");
+}
+
+#[test]
+fn drag_from_x11_drop_timestamp_and_rejected_finished() {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+    let source = connection.new_window(connection.root, 0, 0, 20, 20, false);
+    let source_surface = f.map_as_toplevel(&mut connection, source);
+    let target = connection.new_window(connection.root, 0, 0, 20, 20, false);
+    let target_surface = f.map_as_toplevel(&mut connection, target);
+
+    let xdnd_aware = xdnd_atom(&connection, b"XdndAware");
+    let enter = xdnd_atom(&connection, b"XdndEnter");
+    let position = xdnd_atom(&connection, b"XdndPosition");
+    let status = xdnd_atom(&connection, b"XdndStatus");
+    let drop = xdnd_atom(&connection, b"XdndDrop");
+    let finished = xdnd_atom(&connection, b"XdndFinished");
+    let copy = xdnd_atom(&connection, b"XdndActionCopy");
+    let uri_list = xdnd_atom(&connection, b"text/uri-list");
+    connection.set_property(target, x::ATOM_ATOM, xdnd_aware, &[5u32]);
+
+    let proxy = begin_x11_source_drag(
+        &mut f,
+        &mut connection,
+        source,
+        source_surface,
+        201,
+        &[uri_list],
+    );
+    send_xdnd_client_message(
+        &connection,
+        proxy,
+        enter,
+        [source.resource_id(), 5 << 24, uri_list.resource_id(), 0, 0],
+    );
+    f.testwl.drag_local_enter(target_surface, 5.0, 5.0);
+    f.wait_and_dispatch();
+
+    let mut got_enter = false;
+    let mut got_position = false;
     for _ in 0..50 {
         f.wait_and_dispatch();
         while let Some(event) = connection.poll_for_event().unwrap() {
             let xcb::Event::X(x::Event::ClientMessage(e)) = event else {
                 continue;
             };
-            if e.r#type() == xdnd_finished && e.window() == window {
-                let x::ClientMessageData::Data32(data) = e.data() else {
-                    panic!("finished not 32-bit");
-                };
-                assert_eq!(data[1] & 1, 0);
-                got_finished = true;
+            if e.window() != target {
+                continue;
+            }
+            let x::ClientMessageData::Data32(data) = e.data() else {
+                continue;
+            };
+            if e.r#type() == enter {
+                got_enter = true;
+            } else if e.r#type() == position {
+                assert_eq!(data[2], (5 << 16) | 5);
+                got_position = true;
             }
         }
-        if got_finished {
+        if got_enter && got_position {
             break;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(
-        got_finished,
-        "cancelled Wayland drag did not finish X11 source"
+        got_enter && got_position,
+        "target did not receive Enter+Position"
+    );
+
+    send_xdnd_client_message(
+        &connection,
+        proxy,
+        status,
+        [target.resource_id(), 1, 0, 0, copy.resource_id()],
+    );
+    f.wait_and_dispatch();
+
+    // XdndDrop carries the timestamp in data.l[2]; data.l[1] is reserved.
+    let timestamp = 0x1234_5678;
+    send_xdnd_client_message(
+        &connection,
+        proxy,
+        drop,
+        [source.resource_id(), 0xdead_beef, timestamp, 0, 0],
+    );
+    let mut forwarded_drop = None;
+    for _ in 0..50 {
+        f.wait_and_dispatch();
+        while let Some(event) = connection.poll_for_event().unwrap() {
+            let xcb::Event::X(x::Event::ClientMessage(e)) = event else {
+                continue;
+            };
+            if e.window() == target && e.r#type() == drop {
+                let x::ClientMessageData::Data32(data) = e.data() else {
+                    continue;
+                };
+                forwarded_drop = Some(data);
+            }
+        }
+        if forwarded_drop.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let forwarded_drop = forwarded_drop.expect("forwarded XdndDrop missing");
+    assert_eq!(forwarded_drop[0], proxy.resource_id());
+    assert_eq!(forwarded_drop[1], 0);
+    assert_eq!(forwarded_drop[2], timestamp);
+
+    // Rejecting the drop must finish with success=0 and action=None.
+    send_xdnd_client_message(
+        &connection,
+        proxy,
+        finished,
+        [target.resource_id(), 0, 0, 0, 0],
+    );
+    let (messages, releases) = pump_xdnd_events(&mut f, &mut connection, 300);
+    let finished_msg = messages
+        .iter()
+        .find(|(window, ty, _)| *window == source && *ty == finished)
+        .expect("source did not receive XdndFinished");
+    assert_eq!(finished_msg.2[0], proxy.resource_id());
+    assert_eq!(finished_msg.2[1] & 1, 0);
+    assert_eq!(finished_msg.2[2], 0);
+    assert_eq!(releases, 0);
+}
+
+#[test]
+fn drag_from_x11_rejects_foreign_and_invalid_source_messages() {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+    let source = connection.new_window(connection.root, 0, 0, 20, 20, false);
+    let source_surface = f.map_as_toplevel(&mut connection, source);
+    let foreign = connection.new_window(connection.root, 0, 0, 20, 20, false);
+
+    let enter = xdnd_atom(&connection, b"XdndEnter");
+    let position = xdnd_atom(&connection, b"XdndPosition");
+    let status = xdnd_atom(&connection, b"XdndStatus");
+    let drop = xdnd_atom(&connection, b"XdndDrop");
+    let finished = xdnd_atom(&connection, b"XdndFinished");
+    let copy = xdnd_atom(&connection, b"XdndActionCopy");
+    let uri_list = xdnd_atom(&connection, b"text/uri-list");
+
+    let proxy = begin_x11_source_drag(
+        &mut f,
+        &mut connection,
+        source,
+        source_surface,
+        202,
+        &[uri_list],
+    );
+    let _ = pump_xdnd_events(&mut f, &mut connection, 50);
+
+    // Foreign sources cannot claim the gesture, and Position/Drop before a
+    // valid Enter are ignored even from the selection owner.
+    send_xdnd_client_message(
+        &connection,
+        proxy,
+        enter,
+        [foreign.resource_id(), 5 << 24, uri_list.resource_id(), 0, 0],
+    );
+    send_xdnd_client_message(
+        &connection,
+        proxy,
+        position,
+        [
+            foreign.resource_id(),
+            0,
+            (5 << 16) | 5,
+            x::CURRENT_TIME,
+            copy.resource_id(),
+        ],
+    );
+    send_xdnd_client_message(
+        &connection,
+        proxy,
+        drop,
+        [foreign.resource_id(), 0, 0x1111, 0, 0],
+    );
+    send_xdnd_client_message(
+        &connection,
+        proxy,
+        position,
+        [
+            source.resource_id(),
+            0,
+            (5 << 16) | 5,
+            x::CURRENT_TIME,
+            copy.resource_id(),
+        ],
+    );
+    send_xdnd_client_message(
+        &connection,
+        proxy,
+        drop,
+        [source.resource_id(), 0, 0x2222, 0, 0],
+    );
+    // Versions outside 2..=5 must not start or claim a session.
+    send_xdnd_client_message(
+        &connection,
+        proxy,
+        enter,
+        [source.resource_id(), 6 << 24, uri_list.resource_id(), 0, 0],
+    );
+    send_xdnd_client_message(
+        &connection,
+        proxy,
+        enter,
+        [source.resource_id(), 1 << 24, uri_list.resource_id(), 0, 0],
+    );
+    let (messages, _) = pump_xdnd_events(&mut f, &mut connection, 120);
+    assert!(
+        !messages
+            .iter()
+            .any(|(_, ty, _)| *ty == status || *ty == finished),
+        "invalid/foreign source messages produced XDND replies: {messages:?}"
+    );
+
+    send_xdnd_client_message(
+        &connection,
+        proxy,
+        enter,
+        [source.resource_id(), 5 << 24, uri_list.resource_id(), 0, 0],
+    );
+    send_xdnd_client_message(
+        &connection,
+        proxy,
+        position,
+        [
+            source.resource_id(),
+            0,
+            (5 << 16) | 5,
+            x::CURRENT_TIME,
+            copy.resource_id(),
+        ],
+    );
+    let (messages, _) = pump_xdnd_events(&mut f, &mut connection, 300);
+    assert!(
+        messages.iter().any(|(window, ty, data)| *window == source
+            && *ty == status
+            && data[0] == proxy.resource_id()),
+        "valid source did not receive XdndStatus: {messages:?}"
+    );
+
+    send_xdnd_client_message(
+        &connection,
+        proxy,
+        drop,
+        [foreign.resource_id(), 0, 0x3333, 0, 0],
+    );
+    let (messages, _) = pump_xdnd_events(&mut f, &mut connection, 100);
+    assert!(
+        !messages.iter().any(|(_, ty, _)| *ty == finished),
+        "foreign Drop finished the active source: {messages:?}"
+    );
+}
+
+#[test]
+fn drag_from_x11_cancel_while_pressed_does_not_release_and_can_drag_again() {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+    let source = connection.new_window(connection.root, 0, 0, 20, 20, false);
+    let source_surface = f.map_as_toplevel(&mut connection, source);
+
+    let xdnd_selection = xdnd_atom(&connection, b"XdndSelection");
+    let enter = xdnd_atom(&connection, b"XdndEnter");
+    let finished = xdnd_atom(&connection, b"XdndFinished");
+    let copy = xdnd_atom(&connection, b"XdndActionCopy");
+    let uri_list = xdnd_atom(&connection, b"text/uri-list");
+
+    let proxy = begin_x11_source_drag(
+        &mut f,
+        &mut connection,
+        source,
+        source_surface,
+        203,
+        &[uri_list],
+    );
+    send_xdnd_client_message(
+        &connection,
+        proxy,
+        enter,
+        [source.resource_id(), 5 << 24, uri_list.resource_id(), 0, 0],
+    );
+    let _ = pump_xdnd_events(&mut f, &mut connection, 50);
+
+    // Cancel while the same pointer press is still down: cancel the X11
+    // source through GTK's cancel path (directed Escape), never synthesizing
+    // a button release and not forging an XdndFinished.
+    f.testwl.drag_source_cancelled();
+    f.wait_and_dispatch();
+    let (messages, releases, keys) = pump_events(&mut f, &mut connection, 300);
+    assert!(
+        keys.iter().any(|(window, keycode)| *window == source && *keycode != 0),
+        "cancel did not send a directed Escape key event: {keys:?}"
+    );
+    assert!(
+        !messages
+            .iter()
+            .any(|(window, ty, _)| *window == source && *ty == finished),
+        "cancel must not forge XdndFinished: {messages:?}"
+    );
+    assert_eq!(releases, 0, "cancel while pressed sent a synthetic release");
+    assert!(
+        !f.testwl.drag_started(),
+        "cancel left a Wayland drag source running"
+    );
+
+    // A natural release, then a fresh selection/new press can start a new drag.
+    f.testwl.pointer_button(203, 0, 0x110, false);
+    f.wait_and_dispatch();
+    let _ = pump_xdnd_events(&mut f, &mut connection, 100);
+    connection
+        .send_and_check_request(&x::SetSelectionOwner {
+            owner: x::WINDOW_NONE,
+            selection: xdnd_selection,
+            time: x::CURRENT_TIME,
+        })
+        .unwrap();
+    f.wait_and_dispatch();
+
+    let proxy2 = begin_x11_source_drag(
+        &mut f,
+        &mut connection,
+        source,
+        source_surface,
+        204,
+        &[uri_list],
+    );
+    send_xdnd_client_message(
+        &connection,
+        proxy2,
+        enter,
+        [source.resource_id(), 5 << 24, uri_list.resource_id(), 0, 0],
+    );
+    f.wait_and_dispatch();
+    f.testwl.drag_source_drop_performed();
+    f.testwl.drag_source_finished();
+    let (messages, releases) = pump_xdnd_events(&mut f, &mut connection, 300);
+    let finished_msg = messages
+        .iter()
+        .find(|(window, ty, _)| *window == source && *ty == finished)
+        .expect("second drag did not finish");
+    assert_eq!(finished_msg.2[0], proxy2.resource_id());
+    assert_eq!(finished_msg.2[1] & 1, 1);
+    assert_eq!(finished_msg.2[2], copy.resource_id());
+    assert_eq!(releases, 1);
+}
+
+#[test]
+fn drag_from_x11_drop_then_cancel_is_rejected_not_success() {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+    let source = connection.new_window(connection.root, 0, 0, 20, 20, false);
+    let source_surface = f.map_as_toplevel(&mut connection, source);
+    let enter = xdnd_atom(&connection, b"XdndEnter");
+    let finished = xdnd_atom(&connection, b"XdndFinished");
+    let uri_list = xdnd_atom(&connection, b"text/uri-list");
+    let proxy = begin_x11_source_drag(
+        &mut f,
+        &mut connection,
+        source,
+        source_surface,
+        209,
+        &[uri_list],
+    );
+    send_xdnd_client_message(
+        &connection,
+        proxy,
+        enter,
+        [source.resource_id(), 5 << 24, uri_list.resource_id(), 0, 0],
+    );
+    let _ = pump_xdnd_events(&mut f, &mut connection, 50);
+
+    // Physical release may be reported (dnd_drop_performed) before the drop
+    // is rejected with cancelled; the terminal result must be rejection.
+    f.testwl.drag_source_drop_performed();
+    f.testwl.drag_source_cancelled();
+    let (messages, releases) = pump_xdnd_events(&mut f, &mut connection, 500);
+    let finished_msg = messages
+        .iter()
+        .find(|(window, ty, _)| *window == source && *ty == finished)
+        .expect("rejected drop did not finish X11 source");
+    assert_eq!(finished_msg.2[0], proxy.resource_id());
+    assert_eq!(finished_msg.2[1] & 1, 0);
+    assert_eq!(finished_msg.2[2], 0);
+    assert_eq!(releases, 1, "consumed release should be delivered once");
+    assert!(!f.testwl.drag_started());
+}
+
+#[test]
+fn drag_from_x11_success_releases_once_and_respects_new_press_or_natural_release() {
+    // Successful drop: one targeted synthetic release, then XdndFinished.
+    {
+        let mut f = Fixture::new();
+        let mut connection = Connection::new(&f.display);
+        let source = connection.new_window(connection.root, 0, 0, 20, 20, false);
+        let source_surface = f.map_as_toplevel(&mut connection, source);
+        let enter = xdnd_atom(&connection, b"XdndEnter");
+        let finished = xdnd_atom(&connection, b"XdndFinished");
+        let copy = xdnd_atom(&connection, b"XdndActionCopy");
+        let uri_list = xdnd_atom(&connection, b"text/uri-list");
+        let proxy = begin_x11_source_drag(
+            &mut f,
+            &mut connection,
+            source,
+            source_surface,
+            205,
+            &[uri_list],
+        );
+        send_xdnd_client_message(
+            &connection,
+            proxy,
+            enter,
+            [source.resource_id(), 5 << 24, uri_list.resource_id(), 0, 0],
+        );
+        f.wait_and_dispatch();
+        f.testwl.drag_source_drop_performed();
+        f.testwl.drag_source_finished();
+        let (messages, releases) = pump_xdnd_events(&mut f, &mut connection, 300);
+        let finished_msg = messages
+            .iter()
+            .find(|(window, ty, _)| *window == source && *ty == finished)
+            .expect("source did not receive XdndFinished");
+        assert_eq!(finished_msg.2[1] & 1, 1);
+        assert_eq!(finished_msg.2[2], copy.resource_id());
+        assert_eq!(releases, 1);
+    }
+
+    // A different press after drag start must not receive the old drag's release.
+    {
+        let mut f = Fixture::new();
+        let mut connection = Connection::new(&f.display);
+        let source = connection.new_window(connection.root, 0, 0, 20, 20, false);
+        let source_surface = f.map_as_toplevel(&mut connection, source);
+        let enter = xdnd_atom(&connection, b"XdndEnter");
+        let finished = xdnd_atom(&connection, b"XdndFinished");
+        let uri_list = xdnd_atom(&connection, b"text/uri-list");
+        let proxy = begin_x11_source_drag(
+            &mut f,
+            &mut connection,
+            source,
+            source_surface,
+            206,
+            &[uri_list],
+        );
+        send_xdnd_client_message(
+            &connection,
+            proxy,
+            enter,
+            [source.resource_id(), 5 << 24, uri_list.resource_id(), 0, 0],
+        );
+        f.wait_and_dispatch();
+        f.testwl.pointer_button(207, 0, 0x110, true);
+        f.wait_and_dispatch();
+        f.testwl.drag_source_drop_performed();
+        f.testwl.drag_source_finished();
+        let (messages, releases) = pump_xdnd_events(&mut f, &mut connection, 300);
+        assert!(
+            messages
+                .iter()
+                .any(|(window, ty, _)| *window == source && *ty == finished),
+            "different press drag did not finish"
+        );
+        assert_eq!(releases, 0);
+    }
+
+    // If the natural release already reached Xwayland, do not send another one.
+    {
+        let mut f = Fixture::new();
+        let mut connection = Connection::new(&f.display);
+        let source = connection.new_window(connection.root, 0, 0, 20, 20, false);
+        let source_surface = f.map_as_toplevel(&mut connection, source);
+        let enter = xdnd_atom(&connection, b"XdndEnter");
+        let finished = xdnd_atom(&connection, b"XdndFinished");
+        let uri_list = xdnd_atom(&connection, b"text/uri-list");
+        let proxy = begin_x11_source_drag(
+            &mut f,
+            &mut connection,
+            source,
+            source_surface,
+            208,
+            &[uri_list],
+        );
+        send_xdnd_client_message(
+            &connection,
+            proxy,
+            enter,
+            [source.resource_id(), 5 << 24, uri_list.resource_id(), 0, 0],
+        );
+        f.wait_and_dispatch();
+        f.testwl.pointer_button(208, 0, 0x110, false);
+        f.wait_and_dispatch();
+        let _ = pump_xdnd_events(&mut f, &mut connection, 150);
+        f.testwl.drag_source_drop_performed();
+        f.testwl.drag_source_finished();
+        let (messages, releases) = pump_xdnd_events(&mut f, &mut connection, 300);
+        assert!(
+            messages
+                .iter()
+                .any(|(window, ty, _)| *window == source && *ty == finished),
+            "natural release drag did not finish"
+        );
+        assert_eq!(releases, 0);
+    }
+}
+
+#[test]
+fn drag_from_wayland_ignores_late_finished_and_duplicate_status() {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+    let window = connection.new_window(connection.root, 0, 0, 20, 20, false);
+    let surface = f.map_as_toplevel(&mut connection, window);
+
+    let aware = xdnd_atom(&connection, b"XdndAware");
+    let enter = xdnd_atom(&connection, b"XdndEnter");
+    let status = xdnd_atom(&connection, b"XdndStatus");
+    let finished = xdnd_atom(&connection, b"XdndFinished");
+    let copy = xdnd_atom(&connection, b"XdndActionCopy");
+    connection.set_property(window, x::ATOM_ATOM, aware, &[5u32]);
+
+    f.testwl.start_drag(
+        surface,
+        5.0,
+        5.0,
+        vec![testwl::PasteData {
+            mime_type: "text/uri-list".into(),
+            data: b"file:///tmp/a.txt\r\n".to_vec(),
+        }],
+    );
+    f.wait_and_dispatch();
+
+    let mut source_window = None;
+    for _ in 0..50 {
+        f.wait_and_dispatch();
+        while let Some(event) = connection.poll_for_event().unwrap() {
+            let xcb::Event::X(x::Event::ClientMessage(e)) = event else {
+                continue;
+            };
+            if e.r#type() == enter && e.window() == window {
+                let x::ClientMessageData::Data32(data) = e.data() else {
+                    continue;
+                };
+                source_window = Some(<x::Window as xcb::XidNew>::new(data[0]));
+            }
+        }
+        if source_window.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let source_window = source_window.expect("no XdndEnter received");
+
+    // A Finished before Drop is a late receipt from an old gesture and must not
+    // end the active drag.
+    send_xdnd_client_message(
+        &connection,
+        source_window,
+        finished,
+        [window.resource_id(), 1, copy.resource_id(), 0, 0],
+    );
+    f.wait_and_dispatch();
+    send_xdnd_client_message(
+        &connection,
+        source_window,
+        status,
+        [window.resource_id(), 1, 0, 0, copy.resource_id()],
+    );
+    f.wait_and_dispatch();
+    assert_eq!(f.testwl.drag_accepted(), Some("text/uri-list"));
+
+    // A duplicate late Status without a pending Position must not revoke it.
+    send_xdnd_client_message(
+        &connection,
+        source_window,
+        status,
+        [window.resource_id(), 0, 0, 0, 0],
+    );
+    f.wait_and_dispatch();
+    assert_eq!(f.testwl.drag_accepted(), Some("text/uri-list"));
+}
+
+#[test]
+fn drag_from_x11_touch_drop_does_not_synthesize_release() {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+    let window = connection.new_window(connection.root, 0, 0, 20, 20, false);
+    let surface = f.map_as_toplevel(&mut connection, window);
+
+    let xdnd_selection = xdnd_atom(&connection, b"XdndSelection");
+    let enter = xdnd_atom(&connection, b"XdndEnter");
+    let finished = xdnd_atom(&connection, b"XdndFinished");
+    let copy = xdnd_atom(&connection, b"XdndActionCopy");
+    let uri_list = xdnd_atom(&connection, b"text/uri-list");
+
+    f.testwl.touch_down(89, surface, 0, 5.0, 5.0);
+    f.wait_and_dispatch();
+    connection.set_selection_owner(window, xdnd_selection);
+    f.wait_and_dispatch();
+    let request = connection.await_selection_request();
+    assert_eq!(request.target(), connection.atoms.targets);
+    connection.set_property(
+        request.requestor(),
+        x::ATOM_ATOM,
+        request.property(),
+        &[uri_list],
+    );
+    connection.send_selection_notify(&request);
+    let proxy = find_xdnd_proxy(&connection);
+    send_xdnd_client_message(
+        &connection,
+        proxy,
+        enter,
+        [window.resource_id(), 5 << 24, uri_list.resource_id(), 0, 0],
+    );
+    for _ in 0..20 {
+        f.wait_and_dispatch();
+        if f.testwl.drag_started() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(f.testwl.drag_started(), "touch drag did not start");
+    f.testwl.drag_source_drop_performed();
+    f.testwl.drag_source_finished();
+    let (messages, releases) = pump_xdnd_events(&mut f, &mut connection, 300);
+    let finished_msg = messages
+        .iter()
+        .find(|(win, ty, _)| *win == window && *ty == finished)
+        .expect("touch source did not receive XdndFinished");
+    assert_eq!(finished_msg.2[0], proxy.resource_id());
+    assert_eq!(finished_msg.2[1] & 1, 1);
+    assert_eq!(finished_msg.2[2], copy.resource_id());
+    assert_eq!(releases, 0, "touch drag synthesized a button release");
+}
+
+#[test]
+fn drag_from_x11_timeout_while_pressed_does_not_release() {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+    let window = connection.new_window(connection.root, 0, 0, 20, 20, false);
+    let surface = f.map_as_toplevel(&mut connection, window);
+    let xdnd_selection = xdnd_atom(&connection, b"XdndSelection");
+
+    f.testwl.move_pointer_to(surface, 5.0, 5.0);
+    f.wait_and_dispatch();
+    f.testwl.pointer_button(210, 0, 0x110, true);
+    f.wait_and_dispatch();
+    connection.set_selection_owner(window, xdnd_selection);
+    // Do not answer the TARGETS request; the source times out while pressed
+    // before the Wayland drag was started, so nothing may be injected into it.
+    let (messages, releases, keys) = pump_events(&mut f, &mut connection, 5500);
+    assert!(
+        messages.is_empty(),
+        "timeout before drag start sent XDND messages: {messages:?}"
+    );
+    assert!(keys.is_empty(), "timeout before drag start sent keys: {keys:?}");
+    assert_eq!(
+        releases, 0,
+        "timeout while pressed sent a synthetic release"
     );
 }
 
