@@ -1,3 +1,16 @@
+> [!IMPORTANT]
+> **X11 / Wayland drag-and-drop bridge (local Y900 fork)** — maintained by [KIDult2226](https://github.com/KIDult2226) · branch `dnd-bridge`.
+>
+> **通用 / Universal**
+> - X11→Wayland and Wayland→X11 XDND drag-and-drop: complete terminal handshake, INCR transfer completion, cancel cleanup and source release, and UTF-8 X11 text target aliases (`text/plain`). Operations finish only on the current drag and release resources on cancel.
+>
+> **Y900 / 8E (SM8750) 专用 / specific**
+> - Developed alongside the Y900 touch desktop drag-and-drop path; no Y900-only code. Build/install from source branch `dnd-bridge`.
+>
+> **Branch**: `dnd-bridge` (`41674b2`) · Remote is upstream `Supreeeme/xwayland-satellite`; this local fork is not yet published as a KIDult2226 repository.
+
+---
+
 # xwayland-satellite
 xwayland-satellite grants rootless Xwayland integration to any Wayland compositor implementing xdg_wm_base and viewporter.
 This is particularly useful for compositors that (understandably) do not want to go through implementing support for rootless Xwayland themselves.
