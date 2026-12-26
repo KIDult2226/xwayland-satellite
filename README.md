@@ -1,5 +1,5 @@
 > [!IMPORTANT]
-> **X11 / Wayland drag-and-drop bridge (local Y900 fork)** — maintained by [KIDult2226](https://github.com/KIDult2226) · branch `dnd-bridge`.
+> **X11 / Wayland drag-and-drop bridge (Y900 fork)** — maintained by [KIDult2226](https://github.com/KIDult2226) · fork of [Supreeeme/xwayland-satellite](https://github.com/Supreeeme/xwayland-satellite) ([KIDult2226/xwayland-satellite](https://github.com/KIDult2226/xwayland-satellite), branch `dnd-bridge`).
 >
 > **通用 / Universal**
 > - X11→Wayland and Wayland→X11 XDND drag-and-drop: complete terminal handshake, INCR transfer completion, cancel cleanup and source release, and UTF-8 X11 text target aliases (`text/plain`). Operations finish only on the current drag and release resources on cancel.
@@ -7,7 +7,7 @@
 > **Y900 / 8E (SM8750) 专用 / specific**
 > - Developed alongside the Y900 touch desktop drag-and-drop path; no Y900-only code. Build/install from source branch `dnd-bridge`.
 >
-> **Branch**: `dnd-bridge` (`41674b2`) · Remote is upstream `Supreeeme/xwayland-satellite`; this local fork is not yet published as a KIDult2226 repository.
+> **Branch**: [`dnd-bridge`](https://github.com/KIDult2226/xwayland-satellite/tree/dnd-bridge) · Upstream remains [`Supreeeme/xwayland-satellite`](https://github.com/Supreeeme/xwayland-satellite) (`main`); build/install from the `dnd-bridge` fork branch.
 
 ---
 
