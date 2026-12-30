@@ -5,9 +5,10 @@ use log::{debug, error, warn};
 use rustix::event::{PollFd, PollFlags, poll};
 use smithay_client_toolkit::data_device_manager::WritePipe;
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Error, ErrorKind, Result, Write};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 use xcb::x;
 
 #[derive(Debug)]
@@ -18,10 +19,16 @@ struct SelectionTargetId {
     source: Option<String>,
 }
 
+enum SelectionSink {
+    Pipe(WritePipe),
+    Cache,
+}
+
 struct PendingSelectionData {
+    mime: String,
     target: x::Atom,
     property: x::Atom,
-    pipe: WritePipe,
+    sink: SelectionSink,
     incr: bool,
     active: bool,
 }
@@ -31,9 +38,27 @@ pub struct Selection {
     connection: Rc<xcb::Connection>,
     window: x::Window,
     pending: RefCell<VecDeque<PendingSelectionData>>,
+    cache: RefCell<HashMap<String, Vec<u8>>>,
+    cache_inflight: RefCell<Vec<String>>,
     selection: x::Atom,
     selection_time: u32,
     incr: x::Atom,
+}
+
+fn write_all_pipe(pipe: &mut WritePipe, mut buf: &[u8]) -> Result<()> {
+    while !buf.is_empty() {
+        match pipe.write(buf) {
+            Ok(0) => return Err(Error::from(ErrorKind::WriteZero)),
+            Ok(n) => buf = &buf[n..],
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                let mut pollfds = [PollFd::new(pipe, PollFlags::OUT)];
+                poll(&mut pollfds, None)?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 impl X11Selection for Selection {
@@ -45,7 +70,19 @@ impl X11Selection for Selection {
     }
 
     fn write_to(&self, mime: &str, pipe: WritePipe) {
+        if let Some(data) = self.cache.borrow().get(mime).cloned() {
+            let mut pipe = pipe;
+            if let Err(e) = write_all_pipe(&mut pipe, &data) {
+                warn!("Failed to write cached selection data: {e:?}");
+            }
+            return;
+        }
         if let Some(target) = self.mimes.iter().find(|target| target.name == mime) {
+            debug!(
+                "queueing X11 selection conversion for {mime} (target atom {}) time {}",
+                get_atom_name(&self.connection, target.target),
+                self.selection_time
+            );
             // A lot of X applications do not anticipate the possibility of multiple requests for
             // its owned selection to need the INCR transfer mechanism and will stop sending the
             // necessary `PropertyNotify` events, hanging Wayland transfer receivers.
@@ -53,9 +90,10 @@ impl X11Selection for Selection {
             // `ConvertSelection` starting the next request is not sent until `next_conversion`
             // closes the `WritePipe`, marking termination of that request.
             self.pending.borrow_mut().push_back(PendingSelectionData {
+                mime: mime.to_string(),
                 target: target.target,
                 property: target.property,
-                pipe,
+                sink: SelectionSink::Pipe(pipe),
                 incr: false,
                 active: false,
             });
@@ -69,6 +107,92 @@ impl X11Selection for Selection {
 }
 
 impl Selection {
+    pub(super) fn new_xdnd(
+        connection: Rc<xcb::Connection>,
+        window: x::Window,
+        selection: x::Atom,
+        selection_time: u32,
+        incr: x::Atom,
+        targets: Vec<(String, x::Atom, x::Atom)>,
+    ) -> Self {
+        let mimes = targets
+            .into_iter()
+            .map(|(name, target, property)| SelectionTargetId {
+                name,
+                target,
+                property,
+                source: None,
+            })
+            .collect();
+        Self {
+            mimes,
+            connection,
+            window,
+            pending: RefCell::default(),
+            cache: RefCell::default(),
+            cache_inflight: RefCell::default(),
+            selection,
+            selection_time,
+            incr,
+        }
+    }
+
+    /// Start fetching a MIME's data from the X11 selection into a local cache,
+    /// so a subsequent Wayland `send` request can be answered without waiting for
+    /// a slow X11 INCR round-trip after drop (Qt Wayland targets read immediately).
+    /// Currently not invoked because some X11 sources refuse selection requests
+    /// before receiving XdndDrop; kept for sources that permit early prefetch.
+    #[allow(dead_code)]
+    pub(super) fn prefetch(&self, mime: &str) {
+        if self.cache.borrow().contains_key(mime)
+            || self.cache_inflight.borrow().iter().any(|m| m == mime)
+        {
+            return;
+        }
+        let Some(target) = self.mimes.iter().find(|target| target.name == mime) else {
+            return;
+        };
+        debug!(
+            "prefetching X11 selection data for {mime} (target atom {}) time {}",
+            get_atom_name(&self.connection, target.target),
+            self.selection_time
+        );
+        self.cache_inflight.borrow_mut().push(mime.to_string());
+        self.pending.borrow_mut().push_back(PendingSelectionData {
+            mime: mime.to_string(),
+            target: target.target,
+            property: target.property,
+            sink: SelectionSink::Cache,
+            incr: false,
+            active: false,
+        });
+        if self.pending.borrow().len() == 1 {
+            self.next_conversion();
+        }
+    }
+
+    pub(super) fn handle_notify_target(&self, target: x::Atom) {
+        self.handle_notify(target);
+    }
+
+    /// Fail the active conversion only if the refused notify belongs to the
+    /// currently pending target. An unrelated refusal (e.g. the TARGETS probe
+    /// racing with a prefetch) must not cancel an in-flight prefetch.
+    pub(super) fn fail_pending_target(&self, target: x::Atom) {
+        let matches = self
+            .pending
+            .borrow()
+            .front()
+            .is_some_and(|p| target == x::ATOM_NONE || p.target == target);
+        if matches {
+            self.next_conversion();
+        }
+    }
+
+    pub(super) fn check_for_incr_event(&self, event: &x::PropertyNotifyEvent) -> bool {
+        self.check_for_incr(event)
+    }
+
     /// Finish handling the current pending selection (if any) and queue the next one (if any).
     ///
     /// Regardless of whether the selection conversion succeeds or fails, this function must be
@@ -78,12 +202,53 @@ impl Selection {
     /// # Panics:
     /// This function will panic if the `pending` `RefCell` is actively being borrowed.
     fn next_conversion(&self) {
-        let mut pending = self.pending.borrow_mut();
-        if pending.front().is_some_and(|p| p.active) {
-            pending.pop_front();
-        }
+        loop {
+            let popped_cache_mime = {
+                let mut pending = self.pending.borrow_mut();
+                if pending.front().is_some_and(|p| p.active) {
+                    pending
+                        .pop_front()
+                        .and_then(|p| matches!(p.sink, SelectionSink::Cache).then_some(p.mime))
+                } else {
+                    None
+                }
+            };
+            if let Some(mime) = popped_cache_mime {
+                self.cache_inflight.borrow_mut().retain(|m| m != &mime);
+            }
 
-        while let Some(psd) = pending.front_mut() {
+            // If the next queued Pipe request is already cached, serve it immediately.
+            let cached_pipe = {
+                let pending = self.pending.borrow();
+                match pending.front() {
+                    Some(psd) if !psd.active && matches!(psd.sink, SelectionSink::Pipe(_)) => {
+                        self.cache.borrow().get(&psd.mime).cloned()
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(data) = cached_pipe {
+                if let Some(psd) = self.pending.borrow_mut().pop_front()
+                    && let SelectionSink::Pipe(mut pipe) = psd.sink
+                    && let Err(e) = write_all_pipe(&mut pipe, &data)
+                {
+                    warn!("Failed to write cached selection data: {e:?}");
+                }
+                continue;
+            }
+
+            let mut pending = self.pending.borrow_mut();
+            let Some(psd) = pending.front_mut() else {
+                return;
+            };
+            if psd.active {
+                return;
+            }
+            debug!(
+                "sending ConvertSelection for {} (time {})",
+                get_atom_name(&self.connection, psd.target),
+                self.selection_time
+            );
             if let Err(e) = self
                 .connection
                 .send_and_check_request(&x::ConvertSelection {
@@ -98,11 +263,17 @@ impl Selection {
                     "Failed to request selection data (target: {}, error: {e})",
                     get_atom_name(&self.connection, psd.target),
                 );
-                pending.pop_front();
-            } else {
-                psd.active = true;
-                break;
+                let popped = pending.pop_front();
+                drop(pending);
+                if let Some(psd) = popped
+                    && matches!(psd.sink, SelectionSink::Cache)
+                {
+                    self.cache_inflight.borrow_mut().retain(|m| m != &psd.mime);
+                }
+                continue;
             }
+            psd.active = true;
+            return;
         }
     }
 
@@ -165,35 +336,49 @@ impl Selection {
             }
         };
 
-        // Since the WritePipe given to us can have the O_NONBLOCK flag, we must respect that and
-        // use `select` to monitor when the pipe is available to do more I/O.
-        fn write_all(pipe: &mut WritePipe, mut buf: &[u8]) -> Result<()> {
-            while !buf.is_empty() {
-                match pipe.write(buf) {
-                    Ok(0) => return Err(Error::from(ErrorKind::WriteZero)),
-                    Ok(n) => buf = &buf[n..],
-                    Err(ref e) if e.kind() == ErrorKind::Interrupted => {}
-                    Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
-                        let mut pollfds = [PollFd::new(pipe, PollFlags::OUT)];
-                        poll(&mut pollfds, None)?;
-                    }
-                    Err(e) => return Err(e),
+        let mime = psd.mime.clone();
+        let incr = psd.incr;
+        if matches!(psd.sink, SelectionSink::Cache) {
+            if !data.is_empty() || !incr {
+                let mut cache = self.cache.borrow_mut();
+                if incr {
+                    cache.entry(mime).or_default().extend_from_slice(data);
+                } else {
+                    cache.insert(mime, data.to_vec());
                 }
             }
-            Ok(())
-        }
-
-        if !psd.incr || !data.is_empty() {
-            if let Err(e) = write_all(&mut psd.pipe, data) {
-                warn!("Failed to write selection data: {e:?}");
-            } else if psd.incr {
+            if incr && !data.is_empty() {
                 debug!(
                     "received some incr data for {}",
                     get_atom_name(&self.connection, psd.target)
                 );
                 return;
             }
-        } else if psd.incr {
+            if incr {
+                debug!(
+                    "completed incr for mime {}",
+                    get_atom_name(&self.connection, target)
+                );
+            }
+            drop(pending);
+            self.next_conversion();
+            return;
+        }
+
+        if !incr || !data.is_empty() {
+            let SelectionSink::Pipe(pipe) = &mut psd.sink else {
+                unreachable!();
+            };
+            if let Err(e) = write_all_pipe(pipe, data) {
+                warn!("Failed to write selection data: {e:?}");
+            } else if incr {
+                debug!(
+                    "received some incr data for {}",
+                    get_atom_name(&self.connection, psd.target)
+                );
+                return;
+            }
+        } else if incr {
             // data is empty
             debug!(
                 "completed incr for mime {}",
@@ -223,19 +408,131 @@ impl Selection {
     }
 }
 
-pub struct WaylandIncrInfo {
+/// State for an outgoing X11 INCR transfer (Wayland source -> X11 requestor).
+pub(super) struct WaylandIncrInfo {
     data: Vec<u8>,
     start: usize,
     property: x::Atom,
     target_window: x::Window,
     target_type: x::Atom,
     max_req_bytes: usize,
+    deadline: Instant,
+    done: bool,
+}
+
+impl WaylandIncrInfo {
+    /// Start an INCR transfer by announcing the total length in the INCR property.
+    pub(super) fn start(
+        connection: &xcb::Connection,
+        requestor: x::Window,
+        property: x::Atom,
+        target_type: x::Atom,
+        incr_atom: x::Atom,
+        data: Vec<u8>,
+        max_req_bytes: usize,
+    ) -> std::result::Result<Self, xcb::ProtocolError> {
+        connection.send_and_check_request(&x::ChangeWindowAttributes {
+            window: requestor,
+            value_list: &[x::Cw::EventMask(x::EventMask::PROPERTY_CHANGE)],
+        })?;
+        connection.send_and_check_request(&x::ChangeProperty {
+            mode: x::PropMode::Replace,
+            window: requestor,
+            property,
+            r#type: incr_atom,
+            data: &[data.len() as u32],
+        })?;
+        Ok(Self {
+            data,
+            start: 0,
+            property,
+            target_window: requestor,
+            target_type,
+            max_req_bytes,
+            deadline: Instant::now() + Duration::from_secs(10),
+            done: false,
+        })
+    }
+
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        Some(self.deadline)
+    }
+
+    pub(super) fn timed_out(&self) -> bool {
+        Instant::now() >= self.deadline
+    }
+
+    /// Handle a PropertyNotify(Delete) from the requestor, sending the next chunk.
+    /// Returns whether this event belonged to the transfer (even if it completed).
+    pub(super) fn check_for_incr(
+        &mut self,
+        event: &x::PropertyNotifyEvent,
+        connection: &xcb::Connection,
+    ) -> bool {
+        if self.property != event.atom() || self.target_window != event.window() {
+            return false;
+        }
+        self.deadline = Instant::now() + Duration::from_secs(10);
+
+        if self.start >= self.data.len() && self.start != 0 {
+            // The requestor deleted the last data chunk. ICCCM requires a final
+            // zero-length property to signal end-of-transfer; clients such as
+            // Qt xcb otherwise keep waiting for the terminator.
+            if let Err(e) = connection.send_and_check_request(&x::ChangeProperty {
+                mode: x::PropMode::Replace,
+                window: self.target_window,
+                property: self.property,
+                r#type: self.target_type,
+                data: &[] as &[u8],
+            }) {
+                warn!("failed to write incr terminator: {e:?}");
+            }
+            self.done = true;
+            debug!(
+                "completed incr for mime {}",
+                get_atom_name(connection, self.target_type)
+            );
+            return true;
+        }
+
+        let incr_end = std::cmp::min(self.max_req_bytes + self.start, self.data.len());
+        if let Err(e) = connection.send_and_check_request(&x::ChangeProperty {
+            mode: x::PropMode::Append,
+            window: self.target_window,
+            property: self.property,
+            r#type: self.target_type,
+            data: &self.data[self.start..incr_end],
+        }) {
+            warn!("failed to write selection data: {e:?}");
+            self.done = true;
+            return true;
+        }
+
+        self.start = incr_end;
+        if self.start >= self.data.len() {
+            debug!(
+                "wrote last incr chunk for {}",
+                get_atom_name(connection, self.target_type)
+            );
+        } else {
+            debug!(
+                "wrote incr chunk for {} ({} bytes)",
+                get_atom_name(connection, self.target_type),
+                self.start
+            );
+        }
+        true
+    }
+
+    pub(super) fn is_done(&self) -> bool {
+        self.done
+    }
 }
 
 pub struct WaylandSelection<T: SelectionType> {
     mimes: Vec<SelectionTargetId>,
     inner: ForeignSelection<T>,
-    incr_data: Option<WaylandIncrInfo>,
+    pub(crate) incr_data: Option<WaylandIncrInfo>,
 }
 
 impl<T: SelectionType> WaylandSelection<T> {
@@ -247,41 +544,11 @@ impl<T: SelectionType> WaylandSelection<T> {
         let Some(incr_data) = self.incr_data.as_mut() else {
             return false;
         };
-        if incr_data.property != event.atom() {
-            return false;
-        }
-
-        let incr_end = std::cmp::min(
-            incr_data.max_req_bytes + incr_data.start,
-            incr_data.data.len(),
-        );
-
-        if let Err(e) = connection.send_and_check_request(&x::ChangeProperty {
-            mode: x::PropMode::Append,
-            window: incr_data.target_window,
-            property: incr_data.property,
-            r#type: incr_data.target_type,
-            data: &incr_data.data[incr_data.start..incr_end],
-        }) {
-            warn!("failed to write selection data: {e:?}");
+        let handled = incr_data.check_for_incr(event, connection);
+        if handled && incr_data.is_done() {
             self.incr_data = None;
-            return true;
         }
-
-        if incr_data.start == incr_end {
-            debug!(
-                "completed incr for mime {}",
-                get_atom_name(connection, incr_data.target_type)
-            );
-            self.incr_data = None;
-        } else {
-            debug!(
-                "received some incr data for {}",
-                get_atom_name(connection, incr_data.target_type)
-            );
-            incr_data.start = incr_end;
-        }
-        true
+        handled
     }
 }
 
@@ -504,6 +771,8 @@ impl<T: SelectionType> SelectionDataImpl for SelectionData<T> {
             connection: connection.clone(),
             window: target_window,
             pending: RefCell::default(),
+            cache: RefCell::default(),
+            cache_inflight: RefCell::default(),
             selection: self.atom,
             selection_time: self.last_selection_timestamp,
             incr: atoms.incr,
@@ -602,6 +871,8 @@ impl<T: SelectionType> SelectionDataImpl for SelectionData<T> {
                     property: request.property(),
                     target_type: target.target,
                     max_req_bytes,
+                    deadline: Instant::now() + Duration::from_secs(10),
+                    done: false,
                 });
                 true
             } else {

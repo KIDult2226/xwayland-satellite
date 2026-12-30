@@ -756,6 +756,43 @@ impl Event for client::wl_pointer::Event {
                 if !handle_pending_enter(target, state, "click") {
                     return;
                 }
+                // from linux/input-event-codes.h
+                const LEFT: u32 = 0x110;
+                let pressed =
+                    button_state == WEnum::Value(client::wl_pointer::ButtonState::Pressed);
+                if button == LEFT {
+                    if pressed {
+                        let entity = state.world.get::<&CurrentSurface>(target).ok().and_then(
+                            |cs| match &*cs {
+                                CurrentSurface::Xwayland(entity) => Some(*entity),
+                                CurrentSurface::Decoration(_) => None,
+                            },
+                        );
+                        if let Some(entity) = entity
+                            && let Ok(surface) = state
+                                .world
+                                .get::<&client::wl_surface::WlSurface>(entity)
+                                .map(|s| (*s).clone())
+                        {
+                            let seat = state
+                                .world
+                                .get::<&client::wl_seat::WlSeat>(target)
+                                .ok()
+                                .map(|s| (*s).clone());
+                            state.last_press = Some(crate::server::dnd::LastPress {
+                                serial,
+                                surface,
+                                entity,
+                                seat,
+                                touch: false,
+                                touch_id: None,
+                            });
+                        }
+                    } else if state.last_press.as_ref().is_some_and(|p| !p.touch) {
+                        state.last_press = None;
+                    }
+                }
+
                 let Ok((server, seat, current_surface)) =
                     state
                         .world
@@ -769,14 +806,7 @@ impl Event for client::wl_pointer::Event {
 
                 let mut cmd = CommandBuffer::new();
 
-                // from linux/input-event-codes.h
-                mod button_codes {
-                    pub const LEFT: u32 = 0x110;
-                }
-
-                if button_state == WEnum::Value(client::wl_pointer::ButtonState::Pressed)
-                    && button == button_codes::LEFT
-                {
+                if pressed && button == LEFT {
                     match current_surface {
                         CurrentSurface::Xwayland(entity) => {
                             cmd.insert(*entity, (LastClickSerial(seat.clone(), serial),));
@@ -943,6 +973,7 @@ impl Event for client::wl_touch::Event {
                 y,
             } => {
                 let mut cmd = CommandBuffer::new();
+                let mut new_press = None;
                 {
                     let connection = &mut state.connection;
                     let world = &mut state.inner.world;
@@ -959,6 +990,23 @@ impl Event for client::wl_touch::Event {
                         connection.raise_to_top(*window);
                         let touch = world.get::<&WlTouch>(target).unwrap();
                         touch.down(serial, time, s_surface, id, x * s_factor.0, y * s_factor.0);
+                        if let Some(s_entity) = s_entity
+                            && let Ok(surface) =
+                                world.get::<&client::wl_surface::WlSurface>(s_entity)
+                        {
+                            let seat = world
+                                .get::<&client::wl_seat::WlSeat>(target)
+                                .ok()
+                                .map(|s| (*s).clone());
+                            new_press = Some(crate::server::dnd::LastPress {
+                                serial,
+                                surface: (*surface).clone(),
+                                entity: s_entity,
+                                seat,
+                                touch: true,
+                                touch_id: Some(id as i32),
+                            });
+                        }
                     } else if let Some(&DecorationMarker { parent }) = surface.data() {
                         drop(s_query);
                         let seat = {
@@ -969,6 +1017,9 @@ impl Event for client::wl_touch::Event {
                         decoration::handle_pointer_motion(state, parent, x, y);
                         decoration::handle_pointer_click(state, parent, &seat, serial);
                     }
+                }
+                if let Some(press) = new_press {
+                    state.last_press = Some(press);
                 }
                 cmd.run_on(&mut state.world);
             }
@@ -981,11 +1032,21 @@ impl Event for client::wl_touch::Event {
                 };
                 touch.motion(time, id, x * scale.0, y * scale.0);
             }
+            Self::Up { serial, time, id } => {
+                if state
+                    .last_press
+                    .as_ref()
+                    .is_some_and(|p| p.touch && p.touch_id == Some(id as i32))
+                {
+                    state.last_press = None;
+                }
+                let touch = state.world.get::<&WlTouch>(target).unwrap();
+                touch.up(serial, time, id);
+            }
             _ => {
                 let touch = state.world.get::<&WlTouch>(target).unwrap();
                 simple_event_shunt! {
                     touch, self => [
-                        Up { serial, time, id },
                         Frame,
                         Cancel,
                         Shape { id, major, minor },

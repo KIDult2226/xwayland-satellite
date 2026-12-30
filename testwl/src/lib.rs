@@ -280,6 +280,11 @@ struct State {
     primary: Option<ZwpPrimarySelectionSourceV1>,
     data_device_man: Option<WlDataDeviceManager>,
     data_device: Option<WlDataDevice>,
+    drag_accepted: Option<String>,
+    drag_finished: bool,
+    drag_offer_actions: Option<(u32, u32)>,
+    drag_source: Option<WlDataSource>,
+    drag_serial: Option<u32>,
     primary_man: Option<ZwpPrimarySelectionDeviceManagerV1>,
     primary_device: Option<ZwpPrimarySelectionDeviceV1>,
     xdg_activation: Option<XdgActivationV1>,
@@ -314,6 +319,11 @@ impl Default for State {
             primary_device: None,
             data_device_man: None,
             data_device: None,
+            drag_accepted: None,
+            drag_finished: false,
+            drag_offer_actions: None,
+            drag_source: None,
+            drag_serial: None,
             xdg_activation: None,
             valid_tokens: HashSet::new(),
             token_counter: 0,
@@ -814,6 +824,195 @@ impl Server {
         self.display.flush_clients().unwrap();
     }
 
+    /// Start a drag over `surface` offering `data`, as a Wayland client's drag would.
+    #[track_caller]
+    pub fn start_drag(&mut self, surface: SurfaceId, x: f64, y: f64, data: Vec<PasteData>) {
+        let dev = self
+            .state
+            .data_device
+            .as_ref()
+            .expect("No data device created");
+        let mimes: Vec<_> = data.iter().map(|m| m.mime_type.clone()).collect();
+        let offer = self
+            .client
+            .as_ref()
+            .unwrap()
+            .create_resource::<WlDataOffer, _, State>(&self.dh, 3, data)
+            .unwrap();
+        dev.data_offer(&offer);
+        for mime in mimes {
+            offer.offer(mime);
+        }
+        offer.source_actions(
+            wl_data_device_manager::DndAction::Copy | wl_data_device_manager::DndAction::Move,
+        );
+        let surface = &self
+            .state
+            .surfaces
+            .get(&surface)
+            .expect("No such surface")
+            .surface;
+        dev.enter(25, surface, x, y, Some(&offer));
+        self.state.drag_accepted = None;
+        self.state.drag_finished = false;
+        self.state.drag_offer_actions = None;
+        self.display.flush_clients().unwrap();
+    }
+
+    #[track_caller]
+    pub fn drop_drag(&mut self) {
+        let dev = self
+            .state
+            .data_device
+            .as_ref()
+            .expect("No data device created");
+        dev.drop();
+        dev.leave();
+        self.display.flush_clients().unwrap();
+    }
+
+    /// The mime type the drag target last accepted.
+    pub fn drag_accepted(&self) -> Option<&str> {
+        self.state.drag_accepted.as_deref()
+    }
+
+    pub fn drag_finished(&self) -> bool {
+        self.state.drag_finished
+    }
+
+    /// Last wl_data_offer.set_actions (dnd_actions, preferred_action).
+    pub fn drag_offer_actions(&self) -> Option<(u32, u32)> {
+        self.state.drag_offer_actions
+    }
+
+    #[track_caller]
+    pub fn drag_started(&self) -> bool {
+        self.state.drag_source.is_some()
+    }
+
+    #[track_caller]
+    pub fn drag_serial(&self) -> Option<u32> {
+        self.state.drag_serial
+    }
+
+    #[track_caller]
+    pub fn drag_source_mimes(&self) -> Vec<String> {
+        let Some(source) = &self.state.drag_source else {
+            panic!("No drag source started");
+        };
+        let data: &Mutex<DataSourceData> = source.data().unwrap();
+        data.lock().unwrap().mimes.clone()
+    }
+
+    #[track_caller]
+    pub fn drag_source_target(&mut self, mime: Option<String>) {
+        let Some(source) = self.state.drag_source.clone() else {
+            panic!("No drag source started");
+        };
+        source.target(mime);
+        self.display.flush_clients().unwrap();
+    }
+
+    /// Send a wl_data_source.send event for `mime` and return the read end of the pipe.
+    #[track_caller]
+    pub fn drag_source_send_request(&mut self, mime: &str) -> std::fs::File {
+        let Some(source) = self.state.drag_source.clone() else {
+            panic!("No drag source started");
+        };
+        let (rx, tx) = rustix::pipe::pipe().unwrap();
+        source.send(mime.to_string(), tx.as_fd());
+        drop(tx);
+        self.display.flush_clients().unwrap();
+        std::fs::File::from(rx)
+    }
+
+    #[track_caller]
+    pub fn drag_source_drop_performed(&mut self) {
+        let Some(source) = self.state.drag_source.clone() else {
+            panic!("No drag source started");
+        };
+        source.dnd_drop_performed();
+        self.display.flush_clients().unwrap();
+    }
+
+    #[track_caller]
+    pub fn drag_source_finished(&mut self) {
+        let Some(source) = self.state.drag_source.clone() else {
+            panic!("No drag source started");
+        };
+        source.dnd_finished();
+        self.display.flush_clients().unwrap();
+    }
+
+    #[track_caller]
+    pub fn drag_source_cancelled(&mut self) {
+        let Some(source) = self.state.drag_source.clone() else {
+            panic!("No drag source started");
+        };
+        source.cancelled();
+        self.display.flush_clients().unwrap();
+    }
+
+    #[track_caller]
+    pub fn touch_down(&mut self, serial: u32, surface: SurfaceId, id: i32, x: f64, y: f64) {
+        let touch = self.state.touch.as_ref().expect("No touch object created");
+        let surf = &self.state.surfaces.get(&surface).unwrap().surface;
+        touch.down(serial, 0, surf, id, x, y);
+        self.display.flush_clients().unwrap();
+    }
+
+    #[track_caller]
+    pub fn pointer_button(&mut self, serial: u32, time: u32, button: u32, pressed: bool) {
+        let pointer = self.state.pointer.as_ref().expect("No pointer created");
+        let state = if pressed {
+            wl_pointer::ButtonState::Pressed
+        } else {
+            wl_pointer::ButtonState::Released
+        };
+        pointer.pointer.button(serial, time, button, state);
+        pointer.pointer.frame();
+        self.display.flush_clients().unwrap();
+    }
+
+    #[track_caller]
+    pub fn drag_local_enter(&mut self, surface: SurfaceId, x: f64, y: f64) {
+        let dev = self
+            .state
+            .data_device
+            .as_ref()
+            .expect("No data device created");
+        let surf = &self.state.surfaces.get(&surface).unwrap().surface;
+        dev.enter(1, surf, x, y, None);
+        self.display.flush_clients().unwrap();
+    }
+
+    #[track_caller]
+    pub fn drag_local_motion(&mut self, x: f64, y: f64) {
+        let dev = self
+            .state
+            .data_device
+            .as_ref()
+            .expect("No data device created");
+        dev.motion(0, x, y);
+        self.display.flush_clients().unwrap();
+    }
+
+    #[track_caller]
+    pub fn drag_local_drop(&mut self) {
+        let dev = self
+            .state
+            .data_device
+            .as_ref()
+            .expect("No data device created");
+        dev.drop();
+        dev.leave();
+        // Client-local drags cancel the source on drop in Smithay/niri.
+        if let Some(source) = self.state.drag_source.clone() {
+            source.cancelled();
+        }
+        self.display.flush_clients().unwrap();
+    }
+
     #[track_caller]
     pub fn create_primary_offer(&mut self, data: Vec<PasteData>) {
         let Some(dev) = &self.state.primary_device else {
@@ -1275,7 +1474,7 @@ impl GlobalDispatch<WlDataDeviceManager, ()> for State {
 
 impl Dispatch<WlDataOffer, Vec<PasteData>> for State {
     fn request(
-        _: &mut Self,
+        state: &mut Self,
         _: &Client,
         _: &WlDataOffer,
         request: <WlDataOffer as Resource>::Request,
@@ -1292,6 +1491,18 @@ impl Dispatch<WlDataOffer, Vec<PasteData>> for State {
 
                 PipeWriter::from(fd).write_all(&data[pos].data).unwrap();
             }
+            wl_data_offer::Request::Accept { mime_type, .. } => {
+                state.drag_accepted = mime_type;
+            }
+            wl_data_offer::Request::SetActions {
+                dnd_actions,
+                preferred_action,
+            } => {
+                state.drag_offer_actions = Some((dnd_actions.into(), preferred_action.into()));
+            }
+            wl_data_offer::Request::Finish => {
+                state.drag_finished = true;
+            }
             wl_data_offer::Request::Destroy => {}
             other => todo!("unhandled request: {other:?}"),
         }
@@ -1302,7 +1513,7 @@ impl Dispatch<WlDataSource, Mutex<DataSourceData>> for State {
     fn request(
         state: &mut Self,
         _: &Client,
-        _: &WlDataSource,
+        source: &WlDataSource,
         request: <WlDataSource as Resource>::Request,
         data: &Mutex<DataSourceData>,
         _: &DisplayHandle,
@@ -1313,8 +1524,22 @@ impl Dispatch<WlDataSource, Mutex<DataSourceData>> for State {
             wl_data_source::Request::Offer { mime_type } => {
                 data.mimes.push(mime_type);
             }
+            wl_data_source::Request::SetActions { .. } => {}
             wl_data_source::Request::Destroy => {
-                state.clipboard = None;
+                if state
+                    .clipboard
+                    .as_ref()
+                    .is_some_and(|c| c.id() == source.id())
+                {
+                    state.clipboard = None;
+                }
+                if state
+                    .drag_source
+                    .as_ref()
+                    .is_some_and(|c| c.id() == source.id())
+                {
+                    state.drag_source = None;
+                }
             }
             other => todo!("unhandled request {other:?}"),
         }
@@ -1334,6 +1559,15 @@ impl Dispatch<WlDataDevice, WlSeat> for State {
         match request {
             wl_data_device::Request::SetSelection { source, .. } => {
                 state.clipboard = source;
+            }
+            wl_data_device::Request::StartDrag {
+                source,
+                origin: _,
+                icon: _,
+                serial,
+            } => {
+                state.drag_source = source;
+                state.drag_serial = Some(serial);
             }
             wl_data_device::Request::Release => {
                 state.data_device = None;
@@ -1375,7 +1609,11 @@ impl GlobalDispatch<WlSeat, ()> for State {
         data_init: &mut wayland_server::DataInit<'_, Self>,
     ) {
         let seat = data_init.init(resource, ());
-        seat.capabilities(wl_seat::Capability::Pointer | wl_seat::Capability::Keyboard);
+        seat.capabilities(
+            wl_seat::Capability::Pointer
+                | wl_seat::Capability::Keyboard
+                | wl_seat::Capability::Touch,
+        );
         state.seat = Some(seat);
     }
 }

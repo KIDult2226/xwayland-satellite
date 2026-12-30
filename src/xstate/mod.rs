@@ -2,6 +2,7 @@ mod settings;
 use settings::Settings;
 mod selection;
 use selection::{Selection, SelectionState};
+mod dnd;
 #[cfg(test)]
 mod tests;
 mod xresources;
@@ -109,6 +110,7 @@ pub struct XState {
     root: x::Window,
     wm_window: x::Window,
     selection_state: SelectionState,
+    dnd: dnd::Dnd,
     settings: Settings,
     max_req_bytes: usize,
 }
@@ -202,6 +204,15 @@ impl XState {
                     | SelectionEventMask::SELECTION_CLIENT_CLOSE,
             })
             .unwrap();
+        connection
+            .send_and_check_request(&xcb::xfixes::SelectSelectionInput {
+                window: root,
+                selection: atoms.xdnd_selection,
+                event_mask: SelectionEventMask::SET_SELECTION_OWNER
+                    | SelectionEventMask::SELECTION_WINDOW_DESTROY
+                    | SelectionEventMask::SELECTION_CLIENT_CLOSE,
+            })
+            .unwrap();
         {
             // Setup default cursor theme
             let ctx = CursorContext::new(&connection, screen).unwrap();
@@ -216,6 +227,7 @@ impl XState {
 
         let wm_window = connection.generate_id();
         let selection_state = SelectionState::new(&connection, root, &atoms);
+        let dnd = dnd::Dnd::new(&connection, root);
         let window_atoms = WindowTypes::intern_all(&connection).unwrap();
         let settings = Settings::new(&connection, &atoms, root);
         // maximum-request-length is returned in units of 4 bytes.
@@ -229,6 +241,7 @@ impl XState {
             atoms,
             window_atoms,
             selection_state,
+            dnd,
             settings,
             max_req_bytes,
         };
@@ -335,6 +348,8 @@ impl XState {
     }
 
     pub fn handle_events(&mut self, server_state: &mut super::RealServerState) -> bool {
+        self.handle_dnd_timeouts(server_state);
+        self.handle_dnd_incr_timeout();
         macro_rules! unwrap_or_skip_bad_window_cont {
             ($err:expr) => {
                 unwrap_or_skip_bad_window!($err, continue)
@@ -347,12 +362,17 @@ impl XState {
             handled = true;
             trace!("x11 event: {event:?}");
 
-            if self.handle_selection_event(&event, server_state) {
+            if self.handle_dnd_event(&event, server_state)
+                || self.handle_selection_event(&event, server_state)
+            {
                 continue;
             }
 
             match event {
                 xcb::Event::X(x::Event::CreateNotify(e)) => {
+                    if self.dnd.is_internal_window(e.window()) {
+                        continue;
+                    }
                     debug!("new window: {e:?}");
                     server_state.new_window(
                         e.window(),
@@ -362,6 +382,9 @@ impl XState {
                     );
                 }
                 xcb::Event::X(x::Event::ReparentNotify(e)) => {
+                    if self.dnd.is_internal_window(e.window()) {
+                        continue;
+                    }
                     debug!("reparent event: {e:?}");
                     if e.parent() == self.root {
                         let geometry = self.connection.send_request(&x::GetGeometry {
@@ -394,6 +417,9 @@ impl XState {
                     }
                 }
                 xcb::Event::X(x::Event::MapRequest(e)) => {
+                    if self.dnd.is_internal_window(e.window()) {
+                        continue;
+                    }
                     debug!("requested to map {:?}", e.window());
                     unwrap_or_skip_bad_window_cont!(self.connection.send_and_check_request(
                         &x::ConfigureWindow {
@@ -407,6 +433,9 @@ impl XState {
                     );
                 }
                 xcb::Event::X(x::Event::MapNotify(e)) => {
+                    if self.dnd.is_internal_window(e.window()) {
+                        continue;
+                    }
                     unwrap_or_skip_bad_window_cont!(self.connection.send_and_check_request(
                         &x::ChangeWindowAttributes {
                             window: e.window(),
@@ -428,9 +457,15 @@ impl XState {
                     ));
                 }
                 xcb::Event::X(x::Event::ConfigureNotify(e)) => {
+                    if self.dnd.is_internal_window(e.window()) {
+                        continue;
+                    }
                     server_state.reconfigure_window(e);
                 }
                 xcb::Event::X(x::Event::UnmapNotify(e)) => {
+                    if self.dnd.is_internal_window(e.window()) {
+                        continue;
+                    }
                     if e.window() == self.root {
                         warn!("ignoring UnmapNotify for the root window");
                         continue;
@@ -472,6 +507,9 @@ impl XState {
                     ));
                 }
                 xcb::Event::X(x::Event::DestroyNotify(e)) => {
+                    if self.dnd.is_internal_window(e.window()) {
+                        continue;
+                    }
                     debug!("destroying window {:?}", e.window());
                     server_state.destroy_window(e.window());
                 }
@@ -840,7 +878,8 @@ impl XState {
         event: x::PropertyNotifyEvent,
         server_state: &mut super::RealServerState,
     ) {
-        if self.handle_selection_property_change(&event) {
+        if self.handle_dnd_property_change(&event) || self.handle_selection_property_change(&event)
+        {
             return;
         }
         if event.state() == x::Property::Delete {
@@ -924,6 +963,7 @@ xcb::atoms_struct! {
         supported => b"_NET_SUPPORTED" only_if_exists = false,
         motif_wm_hints => b"_MOTIF_WM_HINTS" only_if_exists = false,
         utf8_string => b"UTF8_STRING" only_if_exists = false,
+        text => b"TEXT" only_if_exists = false,
         clipboard => b"CLIPBOARD" only_if_exists = false,
         clipboard_targets => b"_clipboard_targets" only_if_exists = false,
         targets => b"TARGETS" only_if_exists = false,
@@ -937,6 +977,18 @@ xcb::atoms_struct! {
         primary => b"PRIMARY" only_if_exists = false,
         primary_targets => b"_primary_targets" only_if_exists = false,
         moveresize => b"_NET_WM_MOVERESIZE" only_if_exists = false,
+        xdnd_aware => b"XdndAware" only_if_exists = false,
+        xdnd_proxy => b"XdndProxy" only_if_exists = false,
+        xdnd_selection => b"XdndSelection" only_if_exists = false,
+        xdnd_type_list => b"XdndTypeList" only_if_exists = false,
+        xdnd_targets => b"_xdnd_targets" only_if_exists = false,
+        xdnd_enter => b"XdndEnter" only_if_exists = false,
+        xdnd_position => b"XdndPosition" only_if_exists = false,
+        xdnd_status => b"XdndStatus" only_if_exists = false,
+        xdnd_leave => b"XdndLeave" only_if_exists = false,
+        xdnd_drop => b"XdndDrop" only_if_exists = false,
+        xdnd_finished => b"XdndFinished" only_if_exists = false,
+        xdnd_action_copy => b"XdndActionCopy" only_if_exists = false,
     }
 }
 

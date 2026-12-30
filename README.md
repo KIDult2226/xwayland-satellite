@@ -1,3 +1,16 @@
+> [!IMPORTANT]
+> **X11 / Wayland drag-and-drop bridge (Y900 fork)** — maintained by [KIDult2226](https://github.com/KIDult2226) · fork of [Supreeeme/xwayland-satellite](https://github.com/Supreeeme/xwayland-satellite) ([KIDult2226/xwayland-satellite](https://github.com/KIDult2226/xwayland-satellite), branch `dnd-bridge`).
+>
+> **通用 / Universal**
+> - X11→Wayland and Wayland→X11 XDND drag-and-drop: complete terminal handshake, INCR transfer completion, cancel cleanup and source release, and UTF-8 X11 text target aliases (`text/plain`). Operations finish only on the current drag and release resources on cancel.
+>
+> **Y900 / 8E (SM8750) 专用 / specific**
+> - Developed alongside the Y900 touch desktop drag-and-drop path; no Y900-only code. Build/install from source branch `dnd-bridge`.
+>
+> **Branch**: [`dnd-bridge`](https://github.com/KIDult2226/xwayland-satellite/tree/dnd-bridge) · Upstream remains [`Supreeeme/xwayland-satellite`](https://github.com/Supreeeme/xwayland-satellite) (`main`); build/install from the `dnd-bridge` fork branch.
+
+---
+
 # xwayland-satellite
 xwayland-satellite grants rootless Xwayland integration to any Wayland compositor implementing xdg_wm_base and viewporter.
 This is particularly useful for compositors that (understandably) do not want to go through implementing support for rootless Xwayland themselves.
@@ -76,6 +89,15 @@ Additionally, satellite can *optionally* take advantage of the following protoco
 - Primary selection
 - Tablet input
 - Fractional scale
+
+## Drag and drop
+Satellite bridges XDND drag and drop between X11 windows and Wayland clients in both directions,
+including XdndProxy and INCR transfers for large payloads (e.g. images). Drags are always copy-only:
+satellite reports `XdndActionCopy` so a Wayland source never deletes a file on a "move".
+X11-originated drags are started on the host compositor as a `wl_data_source` with a null drag icon,
+so there is no drag cursor/image while dragging out of an X11 window. If the pointer stays over an
+X11 target, satellite forwards the XDND protocol to that target; drops on Wayland targets are served
+from the X11 `XdndSelection` (including INCR).
 
 ## Troubleshooting
 
